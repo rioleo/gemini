@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gemini Luna</string>
+    <string name="accessibility_service_description">Allows Gemini Luna\'s autonomous agent to inspect screen content and interact with Android apps on your behalf (never reads password fields).</string>
+</resources>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer glowing Gemini star -->
+    <path
+        android:fillColor="#7C8CFF"
+        android:pathData="M54,22 C56,38 70,52 86,54 C70,56 56,70 54,86 C52,70 38,56 22,54 C38,52 52,38 54,22 Z" />
+    <!-- Inner bright core -->
+    <path
+        android:fillColor="#D9E2FF"
+        android:pathData="M54,34 C55.3,44 64,52.7 74,54 C64,55.3 55.3,64 54,74 C52.7,64 44,55.3 34,54 C44,52.7 52.7,44 54,34 Z" />
+    <!-- Cute Charm eyes -->
+    <path
+        android:fillColor="#090915"
+        android:pathData="M45,51 A3,3 0 1,0 45,57 A3,3 0 1,0 45,51 Z" />
+    <path
+        android:fillColor="#090915"
+        android:pathData="M63,51 A3,3 0 1,0 63,57 A3,3 0 1,0 63,51 Z" />
+</vector>

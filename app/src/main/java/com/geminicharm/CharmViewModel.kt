@@ -1,0 +1,1416 @@
+package com.geminicharm
+
+import android.app.Activity
+import android.app.Application
+import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.geminicharm.agent.AntigravityBridgeClient
+import com.geminicharm.agent.LunaOrchestrator
+import com.geminicharm.audio.CharmAudioEngine
+import com.geminicharm.context.GoogleOAuthManager
+import com.geminicharm.context.GoogleOAuthTokens
+import com.geminicharm.context.GoogleWorkspaceBridge
+import com.geminicharm.context.LunaDeviceContextProvider
+import kotlinx.coroutines.runBlocking
+import com.geminicharm.data.CharmStorage
+import com.geminicharm.live.GeminiLiveCallbacks
+import com.geminicharm.live.GeminiLiveClient
+import com.geminicharm.model.AgentRun
+import com.geminicharm.model.AvatarAccessory
+import com.geminicharm.model.AvatarForm
+import com.geminicharm.model.AvatarMood
+import com.geminicharm.model.AvatarPalette
+import com.geminicharm.model.CharmConfig
+import com.geminicharm.model.CharmPersona
+import com.geminicharm.model.CharmTask
+import com.geminicharm.model.CharmVoice
+import com.geminicharm.model.ChatMessage
+import com.geminicharm.model.LiveConnectionState
+import com.geminicharm.model.LunaMiniApp
+import com.geminicharm.model.LunaSelfRule
+import com.geminicharm.model.MemoryFact
+import com.geminicharm.model.MotionState
+import com.geminicharm.safety.LunaSafetyGuard
+import com.geminicharm.safety.SafetyLevel
+import com.geminicharm.sensors.CharmMotionEngine
+import com.geminicharm.tools.CharmToolExecutor
+import com.geminicharm.tools.LunaActionEngine
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class AudioLevelState(
+    val inputLevel: Float = 0f,
+    val outputLevel: Float = 0f
+)
+
+data class CharmUiState(
+    val config: CharmConfig = CharmConfig(),
+    val persona: CharmPersona = CharmPersona(),
+    val liveState: LiveConnectionState = LiveConnectionState.DISCONNECTED,
+    val isPttHeld: Boolean = false,
+    val isModelSpeaking: Boolean = false,
+    val mood: AvatarMood = AvatarMood.CALM,
+    val liveCaption: String = "",
+    val statusBanner: String? = null,
+    val errorMessage: String? = null,
+    val cameraVisionEnabled: Boolean = false,
+    val useFrontCamera: Boolean = false,
+    val isLockedByBiometric: Boolean = false,
+    val isSendingText: Boolean = false,
+    val isDetectingModel: Boolean = false,
+    val messages: List<ChatMessage> = emptyList(),
+    val tasks: List<CharmTask> = emptyList(),
+    val memories: List<MemoryFact> = emptyList(),
+    val isCharging: Boolean = false,
+    val batteryPercent: Int = 100,
+    val pinballHighScore: Int = 0,
+    val miniApps: List<LunaMiniApp> = emptyList(),
+    val activeMiniApp: LunaMiniApp? = null,
+    val isGeneratingMiniApp: Boolean = false,
+    val miniAppError: String? = null,
+    val isGoogleAuthBusy: Boolean = false,
+    val googleAuthStatus: String? = null,
+    val appSigningSha1: String = "",
+    val bridgeStatus: String? = null,
+    val isBridgeBusy: Boolean = false,
+    val selfRules: List<LunaSelfRule> = emptyList()
+)
+
+class CharmViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val storage = CharmStorage(application)
+    private val motionEngine = CharmMotionEngine(application)
+    private val deviceContextProvider = LunaDeviceContextProvider(application)
+    private val workspaceBridge = GoogleWorkspaceBridge(application)
+    private val actionEngine = LunaActionEngine(application)
+    private val antigravityBridge = AntigravityBridgeClient(application)
+    val googleOAuthManager = GoogleOAuthManager(application)
+
+    // High-frequency streams isolated from CharmUiState to avoid full-tree recompositions
+    val motionState: StateFlow<MotionState> = motionEngine.motionState
+    private val _audioLevels = MutableStateFlow(AudioLevelState())
+    val audioLevels: StateFlow<AudioLevelState> = _audioLevels.asStateFlow()
+
+    private val _uiState = MutableStateFlow(
+        CharmUiState(
+            config = storage.loadConfig(),
+            persona = storage.loadPersona(),
+            messages = storage.loadMessages(),
+            tasks = storage.loadTasks(),
+            memories = storage.loadMemories(),
+            miniApps = storage.loadMiniApps(),
+            selfRules = storage.loadSelfRules(),
+            pinballHighScore = storage.loadPinballHighScore(),
+            isLockedByBiometric = storage.loadConfig().biometricLockEnabled,
+            appSigningSha1 = googleOAuthManager.getSigningSha1Fingerprint()
+        )
+    )
+    val uiState: StateFlow<CharmUiState> = _uiState.asStateFlow()
+
+    private val transcriptLock = Any()
+    private val inputTranscriptBuf = StringBuilder()
+    private val outputTranscriptBuf = StringBuilder()
+    private var moodResetJob: Job? = null
+    private var bannerResetJob: Job? = null
+
+    private val audioEngine = CharmAudioEngine(
+        context = application,
+        scope = viewModelScope,
+        onInputLevel = { lvl -> _audioLevels.update { it.copy(inputLevel = lvl) } },
+        onOutputLevel = { lvl ->
+            _audioLevels.update { it.copy(outputLevel = lvl) }
+            val speaking = lvl > 0.04f
+            if (speaking != _uiState.value.isModelSpeaking) {
+                _uiState.update { state ->
+                    state.copy(
+                        isModelSpeaking = speaking,
+                        mood = if (speaking) AvatarMood.SPEAKING
+                        else if (state.isPttHeld) AvatarMood.LISTENING
+                        else AvatarMood.CALM
+                    )
+                }
+            }
+        }
+    )
+
+    private val toolExecutor = CharmToolExecutor(
+        context = application,
+        deviceContextProvider = deviceContextProvider,
+        workspaceBridge = workspaceBridge,
+        actionEngine = actionEngine,
+        getGoogleAccessToken = { resolveFreshGoogleAccessToken() },
+        isPersonalContextAllowed = {
+            _uiState.value.config.personalContextEnabled && !_uiState.value.isLockedByBiometric
+        },
+        getTasks = { _uiState.value.tasks },
+        onAddTask = { task ->
+            viewModelScope.launch {
+                val updated = listOf(task) + _uiState.value.tasks
+                storage.saveTasks(updated)
+                _uiState.update { it.copy(tasks = updated) }
+                awardBondXp(10)
+            }
+        },
+        onCompleteTask = { query ->
+            var matched = false
+            _uiState.update { state ->
+                val idx = state.tasks.indexOfFirst {
+                    !it.completed && it.title.contains(query, ignoreCase = true)
+                }
+                if (idx >= 0) {
+                    matched = true
+                    val updated = state.tasks.toMutableList()
+                    updated[idx] = updated[idx].copy(completed = true)
+                    storage.saveTasks(updated)
+                    state.copy(tasks = updated)
+                } else state
+            }
+            if (matched) awardBondXp(15)
+            matched
+        },
+        onRememberFact = { fact ->
+            viewModelScope.launch {
+                val updated = _uiState.value.memories
+                    .filterNot { it.key.equals(fact.key, ignoreCase = true) } + fact
+                storage.saveMemories(updated)
+                _uiState.update { it.copy(memories = updated) }
+                awardBondXp(8)
+            }
+        },
+        onSetMood = { mood -> setTemporaryMood(mood, 6000L) },
+        onToggleCamera = { enabled ->
+            _uiState.update { it.copy(cameraVisionEnabled = enabled) }
+        },
+        onCreateMiniApp = { prompt -> generateAndLaunchMiniApp(prompt) },
+        onUpgradeMiniApp = { title, improvement -> upgradeMiniAppByTitle(title, improvement) },
+        onDelegateGoal = { goal -> delegateAutonomousGoal(goal) },
+        onDelegateToAntigravity = { goal, selfMod -> startAntigravityDelegation(goal, selfMod) },
+        onInstallSelfUpdate = { triggerSelfUpdateFromAgent() },
+        onAddSelfRule = { rule -> addSelfRule(rule) },
+        onInspectSelfState = { inspectSelfStateJson() },
+        onUpdateSelfState = { patch -> updateSelfStateJson(patch) },
+        onInvestigateHolistically = { query, dateHint ->
+            runLiveCrossSourceLookup(query, dateHint)
+        },
+        getMotionState = { motionEngine.motionState.value }
+    )
+
+    private val orchestrator: LunaOrchestrator = LunaOrchestrator(
+        scope = viewModelScope,
+        toolExecutor = toolExecutor,
+        onRunCompleted = { completed ->
+            hapticTick(strong = true)
+            showBanner("Agent done: ${completed.finalSummary.take(60)}")
+            appendMessage(
+                ChatMessage(
+                    isUser = false,
+                    text = completed.finalSummary.ifBlank { "Autonomous run finished." },
+                    toolBadge = completed.role
+                )
+            )
+            if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
+                liveClient.sendTextTurn(
+                    "[SYSTEM AGENT REPORT] Delegated goal '${completed.goal}' finished with result: ${completed.finalSummary}. Summarize briefly for the user."
+                )
+            }
+        }
+    )
+
+    val agentRuns: StateFlow<List<AgentRun>> = orchestrator.runs
+
+    private val liveClient: GeminiLiveClient = GeminiLiveClient(
+        toolExecutor = toolExecutor,
+        callbacks = object : GeminiLiveCallbacks {
+            override fun onConnectionStateChanged(
+                state: LiveConnectionState,
+                errorMessage: String?
+            ) {
+                _uiState.update { current ->
+                    val nextMood = when (state) {
+                        LiveConnectionState.CONNECTING -> AvatarMood.THINKING
+                        LiveConnectionState.CONNECTED -> if (current.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
+                        LiveConnectionState.ERROR -> AvatarMood.SURPRISED
+                        LiveConnectionState.DISCONNECTED -> AvatarMood.CALM
+                    }
+                    current.copy(
+                        liveState = state,
+                        errorMessage = errorMessage,
+                        mood = nextMood,
+                        isPttHeld = if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) false else current.isPttHeld,
+                        isModelSpeaking = if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) false else current.isModelSpeaking,
+                        liveCaption = if (state == LiveConnectionState.DISCONNECTED) "" else current.liveCaption
+                    )
+                }
+                if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) {
+                    audioEngine.stopRecording()
+                    audioEngine.stopPlayback()
+                }
+            }
+
+            override fun onSetupComplete() {
+                hapticTick(strong = true)
+                audioEngine.startPlayback()
+                // Strict PTT: only open microphone if the user is actively holding the PTT button
+                if (_uiState.value.isPttHeld) {
+                    beginPttCapture()
+                }
+            }
+
+            override fun onAudioOutput(pcm24kBytes: ByteArray) {
+                audioEngine.enqueueAudioOutput(pcm24kBytes)
+            }
+
+            override fun onInterrupted() {
+                audioEngine.interruptPlayback()
+                flushOutputTranscript()
+                _uiState.update { it.copy(isModelSpeaking = false, mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM) }
+            }
+
+            override fun onInputTranscript(text: String) {
+                val snap = synchronized(transcriptLock) {
+                    inputTranscriptBuf.append(text)
+                    inputTranscriptBuf.toString().trim()
+                }
+                _uiState.update { it.copy(liveCaption = snap) }
+            }
+
+            override fun onOutputTranscript(text: String) {
+                val shouldFlushInput = synchronized(transcriptLock) { inputTranscriptBuf.isNotEmpty() }
+                if (shouldFlushInput) flushInputTranscript()
+                val snap = synchronized(transcriptLock) {
+                    outputTranscriptBuf.append(text)
+                    outputTranscriptBuf.toString().trim()
+                }
+                _uiState.update { it.copy(liveCaption = snap) }
+            }
+
+            override fun onTurnComplete() {
+                flushInputTranscript()
+                flushOutputTranscript()
+                awardBondXp(6)
+                _uiState.update {
+                    it.copy(
+                        isModelSpeaking = false,
+                        mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
+                    )
+                }
+            }
+
+            override fun onToolActivity(badge: String) {
+                hapticTick(strong = false)
+                showBanner(badge)
+                appendMessage(
+                    ChatMessage(
+                        isUser = false,
+                        text = badge,
+                        toolBadge = "Agent Action"
+                    )
+                )
+            }
+        }
+    )
+
+    init {
+        viewModelScope.launch {
+            motionEngine.motionState.collect { motion ->
+                val current = _uiState.value
+                val overrideMood = when {
+                    motion.shakeIntensity > 0.42f -> AvatarMood.DIZZY
+                    motion.isUpsideDown && current.liveState != LiveConnectionState.CONNECTED ->
+                        AvatarMood.SURPRISED
+                    motion.isCharging && current.liveState == LiveConnectionState.DISCONNECTED &&
+                        current.mood == AvatarMood.CALM -> AvatarMood.CHARGING
+                    !motion.isCharging && current.mood == AvatarMood.CHARGING -> AvatarMood.CALM
+                    else -> current.mood
+                }
+                // Only push to CharmUiState when discrete status actually changes
+                if (overrideMood != current.mood ||
+                    motion.isCharging != current.isCharging ||
+                    motion.batteryPercent != current.batteryPercent
+                ) {
+                    _uiState.update {
+                        it.copy(
+                            mood = overrideMood,
+                            isCharging = motion.isCharging,
+                            batteryPercent = motion.batteryPercent
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onAppForegrounded() {
+        motionEngine.start()
+    }
+
+    fun onAppBackgrounded() {
+        motionEngine.stop()
+    }
+
+    fun onAppStopped() {
+        if (_uiState.value.config.biometricLockEnabled) {
+            _uiState.update { it.copy(isLockedByBiometric = true) }
+        }
+    }
+
+    /**
+     * Strict Push-to-Talk: press & hold opens mic and sends activityStart;
+     * releasing immediately stops mic capture and sends activityEnd.
+     */
+    fun onPttPressStart() {
+        val state = _uiState.value
+        if (state.isLockedByBiometric || state.isPttHeld) return
+        if (state.config.apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    errorMessage = "Tap Settings (top right) to add your Gemini API key.",
+                    mood = AvatarMood.CURIOUS
+                )
+            }
+            hapticTick(strong = false)
+            return
+        }
+
+        hapticTick(strong = true)
+        audioEngine.interruptPlayback()
+        _uiState.update {
+            it.copy(
+                isPttHeld = true,
+                isModelSpeaking = false,
+                errorMessage = null,
+                mood = AvatarMood.LISTENING
+            )
+        }
+
+        when (state.liveState) {
+            LiveConnectionState.CONNECTED -> beginPttCapture()
+            LiveConnectionState.CONNECTING -> Unit // onSetupComplete will call beginPttCapture()
+            LiveConnectionState.DISCONNECTED, LiveConnectionState.ERROR -> startLiveSession()
+        }
+    }
+
+    fun onPttPressEnd() {
+        if (!_uiState.value.isPttHeld) return
+        hapticTick(strong = false)
+        audioEngine.stopRecording()
+        if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
+            liveClient.sendActivityEnd()
+        }
+        _uiState.update {
+            it.copy(
+                isPttHeld = false,
+                mood = if (it.liveState == LiveConnectionState.CONNECTED) AvatarMood.THINKING else AvatarMood.CALM
+            )
+        }
+    }
+
+    private fun beginPttCapture() {
+        audioEngine.interruptPlayback()
+        liveClient.sendActivityStart()
+        audioEngine.startRecording { pcm ->
+            if (_uiState.value.isPttHeld) {
+                liveClient.sendAudioChunk(pcm)
+            }
+        }
+    }
+
+    fun toggleLiveSession() {
+        val current = _uiState.value
+        if (current.isLockedByBiometric) return
+        when (current.liveState) {
+            LiveConnectionState.CONNECTED, LiveConnectionState.CONNECTING -> stopLiveSession()
+            LiveConnectionState.DISCONNECTED, LiveConnectionState.ERROR -> startLiveSession()
+        }
+    }
+
+    fun startLiveSession() {
+        val state = _uiState.value
+        if (state.isLockedByBiometric) return
+        if (state.liveState == LiveConnectionState.CONNECTED ||
+            state.liveState == LiveConnectionState.CONNECTING
+        ) return
+        if (state.config.apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    errorMessage = "Tap Settings (top right) to add your Gemini API key.",
+                    mood = AvatarMood.CURIOUS
+                )
+            }
+            hapticTick(strong = false)
+            return
+        }
+        _uiState.update { it.copy(errorMessage = null, liveCaption = "Connecting...") }
+        val contextSnapshot = if (state.config.personalContextEnabled) {
+            deviceContextProvider.buildCompactLiveContextSnapshot(
+                batteryPercent = state.batteryPercent,
+                isCharging = state.isCharging
+            )
+        } else ""
+        liveClient.connect(
+            apiKey = state.config.apiKey,
+            modelName = state.config.liveModel,
+            persona = state.persona,
+            memories = state.memories,
+            tasks = state.tasks,
+            selfRules = state.selfRules,
+            safetyLevel = state.config.safetyLevel,
+            deviceContextSnapshot = contextSnapshot
+        )
+    }
+
+    fun stopLiveSession() {
+        flushInputTranscript()
+        flushOutputTranscript()
+        audioEngine.stopRecording()
+        audioEngine.stopPlayback()
+        liveClient.disconnect()
+        hapticTick(strong = false)
+    }
+
+    fun onAvatarPetted() {
+        hapticTick(strong = false)
+        // Tapping Luna while she is speaking on speakerphone acts as an intentional instant barge-in
+        if (_uiState.value.liveState == LiveConnectionState.CONNECTED && audioEngine.isSpeakerEchoGateActive) {
+            audioEngine.interruptPlayback()
+            _uiState.update { it.copy(mood = AvatarMood.LISTENING) }
+            showBanner("Interrupted — listening")
+            return
+        }
+        awardBondXp(1)
+        setTemporaryMood(AvatarMood.CURIOUS, 1800L)
+    }
+
+    fun toggleCameraVision() {
+        hapticTick(strong = false)
+        _uiState.update { it.copy(cameraVisionEnabled = !it.cameraVisionEnabled) }
+    }
+
+    fun switchCameraFacing() {
+        hapticTick(strong = false)
+        _uiState.update { it.copy(useFrontCamera = !it.useFrontCamera) }
+    }
+
+    fun onCameraFrameCaptured(jpegBytes: ByteArray) {
+        if (_uiState.value.liveState == LiveConnectionState.CONNECTED &&
+            _uiState.value.cameraVisionEnabled
+        ) {
+            liveClient.sendVideoFrame(jpegBytes)
+        }
+    }
+
+    fun unlockBiometric() {
+        hapticTick(strong = true)
+        _uiState.update { it.copy(isLockedByBiometric = false) }
+        setTemporaryMood(AvatarMood.HAPPY, 2500L)
+    }
+
+    fun lockNow() {
+        stopLiveSession()
+        _uiState.update { it.copy(isLockedByBiometric = true, cameraVisionEnabled = false) }
+    }
+
+    fun sendTextMessage(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isBlank()) return
+        appendMessage(ChatMessage(isUser = true, text = clean))
+        awardBondXp(5)
+
+        val state = _uiState.value
+        if (state.liveState == LiveConnectionState.CONNECTED) {
+            liveClient.sendTextTurn(clean)
+            return
+        }
+
+        if (state.config.apiKey.isBlank()) {
+            appendMessage(
+                ChatMessage(
+                    isUser = false,
+                    text = "I'm in offline pocket mode! Swipe up to add your Gemini API key so we can talk live."
+                )
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSendingText = true, mood = AvatarMood.THINKING) }
+            val result = liveClient.sendQuickTextRest(
+                apiKey = state.config.apiKey,
+                modelName = state.config.textModel,
+                prompt = clean,
+                persona = state.persona,
+                memories = state.memories,
+                safetyLevel = state.config.safetyLevel
+            )
+            _uiState.update { it.copy(isSendingText = false) }
+            result.onSuccess { reply ->
+                appendMessage(ChatMessage(isUser = false, text = reply))
+                setTemporaryMood(AvatarMood.HAPPY, 3500L)
+            }.onFailure { err ->
+                appendMessage(
+                    ChatMessage(
+                        isUser = false,
+                        text = "Couldn't reach Gemini: ${err.message ?: "check your API key"}"
+                    )
+                )
+                setTemporaryMood(AvatarMood.SURPRISED, 3000L)
+            }
+        }
+    }
+
+    fun autoDetectLiveModel() {
+        val key = _uiState.value.config.apiKey.trim()
+        if (key.isBlank()) {
+            showBanner("Enter your Gemini API key first")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isDetectingModel = true) }
+            val res = liveClient.discoverBestModels(key)
+            _uiState.update { it.copy(isDetectingModel = false) }
+            res.onSuccess { (bestLive, bestText) ->
+                updateConfig { it.copy(liveModel = bestLive, textModel = bestText) }
+                showBanner("Detected: $bestLive + $bestText")
+                hapticTick(strong = true)
+            }.onFailure { err ->
+                showBanner("Detect failed: ${err.message?.take(60)}")
+            }
+        }
+    }
+
+    /**
+     * One-tap Google OAuth flow:
+     * 1. Tries native Play Services Identity AuthorizationClient first (1-tap OS account sheet,
+     *    requiring your Google Cloud Android OAuth client for com.geminicharm + signing SHA-1).
+     * 2. If native Play Services fails and a Google OAuth Client ID is configured, automatically
+     *    falls back to OAuth 2.0 + PKCE (RFC 8252 `com.geminicharm:/oauth2redirect`) with offline
+     *    refresh_token auto-renewal.
+     */
+    fun startGoogleSignIn(
+        activity: Activity,
+        onNeedsNativeConsent: (android.app.PendingIntent) -> Unit
+    ) {
+        val clientId = _uiState.value.config.googleOAuthClientId.trim()
+        _uiState.update { it.copy(isGoogleAuthBusy = true, googleAuthStatus = "Connecting to Google...") }
+
+        googleOAuthManager.launchNativeGoogleAuth(
+            activity = activity,
+            onAuthorizedImmediately = { accessToken ->
+                onNativeGoogleTokenReceived(accessToken)
+            },
+            onNeedsUserConsent = { pendingIntent ->
+                onNeedsNativeConsent(pendingIntent)
+            },
+            onError = { nativeErr ->
+                if (clientId.isNotBlank()) {
+                    _uiState.update { it.copy(googleAuthStatus = "Opening Google sign-in...") }
+                    val pkce = googleOAuthManager.launchPkceBrowserAuth(activity, clientId)
+                    pkce.onFailure { pkceErr ->
+                        _uiState.update {
+                            it.copy(
+                                isGoogleAuthBusy = false,
+                                googleAuthStatus = pkceErr.message ?: nativeErr
+                            )
+                        }
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isGoogleAuthBusy = false,
+                            googleAuthStatus = nativeErr
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    fun onNativeGoogleTokenReceived(accessToken: String) {
+        viewModelScope.launch {
+            val email = googleOAuthManager.fetchUserEmail(accessToken)
+            updateConfig {
+                it.copy(
+                    googleAccessToken = accessToken,
+                    googleTokenExpiresAtMs = System.currentTimeMillis() + 3500_000L,
+                    googleAccountEmail = email
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    isGoogleAuthBusy = false,
+                    googleAuthStatus = if (email.isNotBlank()) "Connected as $email" else "Google Account connected!"
+                )
+            }
+            hapticTick(strong = true)
+            showBanner("Google Account connected!")
+        }
+    }
+
+    fun onNativeGoogleAuthCancelled(reason: String? = null) {
+        _uiState.update {
+            it.copy(
+                isGoogleAuthBusy = false,
+                googleAuthStatus = reason ?: "Google sign-in cancelled"
+            )
+        }
+    }
+
+    fun handleGoogleOAuthRedirect(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGoogleAuthBusy = true, googleAuthStatus = "Finishing Google sign-in...") }
+            val res = googleOAuthManager.handlePkceRedirect(uri)
+            res.onSuccess { tokens ->
+                updateConfig {
+                    it.copy(
+                        googleAccessToken = tokens.accessToken,
+                        googleRefreshToken = tokens.refreshToken.ifBlank { it.googleRefreshToken },
+                        googleTokenExpiresAtMs = tokens.expiresAtMs,
+                        googleAccountEmail = tokens.accountEmail.ifBlank { it.googleAccountEmail }
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isGoogleAuthBusy = false,
+                        googleAuthStatus = "Connected as ${tokens.accountEmail.ifBlank { "Google Account" }}"
+                    )
+                }
+                hapticTick(strong = true)
+                showBanner("Connected to Google!")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isGoogleAuthBusy = false,
+                        googleAuthStatus = err.message ?: "Google sign-in failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectGoogleAccount() {
+        val cfg = _uiState.value.config
+        viewModelScope.launch {
+            googleOAuthManager.revokeToken(cfg.googleRefreshToken.ifBlank { cfg.googleAccessToken })
+            updateConfig {
+                it.copy(
+                    googleAccessToken = "",
+                    googleRefreshToken = "",
+                    googleTokenExpiresAtMs = 0L,
+                    googleAccountEmail = ""
+                )
+            }
+            _uiState.update { it.copy(googleAuthStatus = "Google Account disconnected") }
+            showBanner("Google Account disconnected")
+        }
+    }
+
+    private fun resolveFreshGoogleAccessToken(): String {
+        val cfg = _uiState.value.config
+        val current = GoogleOAuthTokens(
+            accessToken = cfg.googleAccessToken,
+            refreshToken = cfg.googleRefreshToken,
+            expiresAtMs = cfg.googleTokenExpiresAtMs,
+            accountEmail = cfg.googleAccountEmail
+        )
+        if (current.isAccessTokenFresh) return current.accessToken
+        if (current.refreshToken.isNotBlank() && cfg.googleOAuthClientId.isNotBlank()) {
+            val refreshed = runBlocking {
+                googleOAuthManager.refreshAccessToken(cfg.googleOAuthClientId, current)
+            }.getOrNull()
+            if (refreshed != null) {
+                updateConfig {
+                    it.copy(
+                        googleAccessToken = refreshed.accessToken,
+                        googleTokenExpiresAtMs = refreshed.expiresAtMs
+                    )
+                }
+                return refreshed.accessToken
+            }
+        }
+        return current.accessToken
+    }
+
+    fun updateConfig(transform: (CharmConfig) -> CharmConfig) {
+        val next = transform(_uiState.value.config)
+        storage.saveConfig(next)
+        _uiState.update {
+            it.copy(
+                config = next,
+                errorMessage = null,
+                isLockedByBiometric = if (!next.biometricLockEnabled) false else it.isLockedByBiometric
+            )
+        }
+    }
+
+    fun updatePersona(transform: (CharmPersona) -> CharmPersona) {
+        val next = transform(_uiState.value.persona)
+        storage.savePersona(next)
+        _uiState.update { it.copy(persona = next) }
+    }
+
+    fun setPersonaForm(form: AvatarForm) {
+        hapticTick(strong = false)
+        updatePersona { it.copy(form = form) }
+    }
+
+    fun setPersonaPalette(palette: AvatarPalette) {
+        hapticTick(strong = false)
+        updatePersona { it.copy(palette = palette) }
+    }
+
+    fun setPersonaAccessory(accessory: AvatarAccessory) {
+        if (!_uiState.value.persona.isAccessoryUnlocked(accessory)) return
+        hapticTick(strong = false)
+        updatePersona { it.copy(accessory = accessory) }
+    }
+
+    fun setPersonaVoice(voice: CharmVoice) {
+        hapticTick(strong = false)
+        updatePersona { it.copy(voice = voice) }
+    }
+
+    fun addManualTask(title: String) {
+        val clean = title.trim()
+        if (clean.isBlank()) return
+        val updated = listOf(CharmTask(title = clean)) + _uiState.value.tasks
+        storage.saveTasks(updated)
+        _uiState.update { it.copy(tasks = updated) }
+        awardBondXp(4)
+    }
+
+    fun toggleTaskCompleted(id: String) {
+        val updated = _uiState.value.tasks.map {
+            if (it.id == id) it.copy(completed = !it.completed) else it
+        }
+        storage.saveTasks(updated)
+        _uiState.update { it.copy(tasks = updated) }
+        hapticTick(strong = false)
+    }
+
+    fun deleteTask(id: String) {
+        val updated = _uiState.value.tasks.filterNot { it.id == id }
+        storage.saveTasks(updated)
+        _uiState.update { it.copy(tasks = updated) }
+    }
+
+    fun deleteMemory(key: String) {
+        val updated = _uiState.value.memories.filterNot { it.key == key }
+        storage.saveMemories(updated)
+        _uiState.update { it.copy(memories = updated) }
+    }
+
+    fun clearHistory() {
+        storage.saveMessages(emptyList())
+        _uiState.update { it.copy(messages = emptyList()) }
+    }
+
+    fun reportMinigameScore(score: Int, xpReward: Int = 5) {
+        if (score > _uiState.value.pinballHighScore) {
+            storage.savePinballHighScore(score)
+            _uiState.update { it.copy(pinballHighScore = score) }
+        }
+        awardBondXp(xpReward)
+    }
+
+    fun generateAndLaunchMiniApp(prompt: String) {
+        val state = _uiState.value
+        val safetyCheck = LunaSafetyGuard.checkPromptSafety(prompt)
+        if (!safetyCheck.safe) {
+            _uiState.update { it.copy(miniAppError = safetyCheck.reason) }
+            showBanner(safetyCheck.reason ?: "Blocked by AI Safety Shield")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isGeneratingMiniApp = true,
+                    miniAppError = null,
+                    mood = AvatarMood.THINKING
+                )
+            }
+            val result = liveClient.generateMiniApp(
+                apiKey = state.config.apiKey,
+                modelName = state.config.textModel,
+                userRequest = prompt,
+                safetyLevel = state.config.safetyLevel
+            )
+            result.onSuccess { app ->
+                val updated = _uiState.value.miniApps + app
+                storage.saveUserMiniApps(updated)
+                _uiState.update {
+                    it.copy(
+                        isGeneratingMiniApp = false,
+                        miniApps = updated,
+                        activeMiniApp = app
+                    )
+                }
+                awardBondXp(20)
+                hapticTick(strong = true)
+                showBanner("Created Mini-App: ${app.title}")
+            }.onFailure { err ->
+                val msg = err.message ?: "Could not generate Mini-App"
+                _uiState.update {
+                    it.copy(
+                        isGeneratingMiniApp = false,
+                        miniAppError = msg
+                    )
+                }
+                showBanner(msg.take(65))
+            }
+        }
+    }
+
+    fun launchMiniApp(app: LunaMiniApp) {
+        hapticTick(strong = false)
+        _uiState.update { it.copy(activeMiniApp = app, cameraVisionEnabled = false) }
+    }
+
+    fun closeActiveMiniApp() {
+        _uiState.update { it.copy(activeMiniApp = null) }
+    }
+
+    fun deleteMiniApp(id: String) {
+        val updated = _uiState.value.miniApps.filterNot { it.id == id && !it.isBuiltInSample }
+        storage.saveUserMiniApps(updated)
+        _uiState.update {
+            it.copy(
+                miniApps = updated,
+                activeMiniApp = if (it.activeMiniApp?.id == id) null else it.activeMiniApp
+            )
+        }
+    }
+
+    fun testAntigravityBridge() {
+        val cfg = _uiState.value.config
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Testing bridge...") }
+            val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+            _uiState.update {
+                it.copy(
+                    isBridgeBusy = false,
+                    bridgeStatus = if (health.ok) {
+                        "${health.message}${if (health.apkAvailable) " • OTA APK ready" else ""}"
+                    } else {
+                        "Bridge error: ${health.message}"
+                    }
+                )
+            }
+            if (health.ok) hapticTick(strong = true)
+        }
+    }
+
+    fun installLatestSelfUpdate() {
+        val cfg = _uiState.value.config
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Downloading Luna update APK...") }
+            val res = antigravityBridge.downloadAndTriggerSelfUpdate(
+                cfg.antigravityBridgeUrl,
+                cfg.antigravityBridgeToken
+            )
+            res.onSuccess { msg ->
+                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                showBanner(msg)
+            }.onFailure { err ->
+                val msg = err.message ?: "Update failed"
+                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                showBanner(msg.take(65))
+            }
+        }
+    }
+
+    private fun triggerSelfUpdateFromAgent(): org.json.JSONObject {
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeUrl.isBlank() || cfg.antigravityBridgeToken.isBlank()) {
+            return org.json.JSONObject()
+                .put("status", "not_configured")
+                .put("message", "Configure Antigravity Bridge URL and Token in Settings first.")
+        }
+        installLatestSelfUpdate()
+        return org.json.JSONObject().put("status", "downloading_update")
+    }
+
+    private fun startAntigravityDelegation(goal: String, selfModify: Boolean): org.json.JSONObject {
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeUrl.isBlank() || cfg.antigravityBridgeToken.isBlank()) {
+            return org.json.JSONObject()
+                .put("status", "not_configured")
+                .put("message", "Antigravity Bridge is not configured yet. Add the Bridge URL and Token in Settings.")
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Sending to Antigravity...") }
+            showBanner(if (selfModify) "Antigravity self-upgrade started" else "Sent to Antigravity")
+            val started = antigravityBridge.delegateTask(
+                baseUrl = cfg.antigravityBridgeUrl,
+                token = cfg.antigravityBridgeToken,
+                goal = goal,
+                selfModify = selfModify
+            )
+            started.onFailure { err ->
+                val msg = err.message ?: "Could not reach Antigravity Bridge"
+                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                showBanner(msg.take(65))
+            }.onSuccess { taskId ->
+                _uiState.update { it.copy(bridgeStatus = "Antigravity running ($taskId)...") }
+                val polled = antigravityBridge.pollUntilComplete(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    taskId = taskId,
+                    onTick = { status -> _uiState.update { it.copy(bridgeStatus = status) } }
+                )
+                polled.onSuccess { res ->
+                    _uiState.update {
+                        it.copy(
+                            isBridgeBusy = false,
+                            bridgeStatus = "Completed${if (res.apkUpdated) " (New APK ready!)" else ""}"
+                        )
+                    }
+                    hapticTick(strong = true)
+                    val summary = res.reply.ifBlank { "Remote Antigravity finished the task." }
+                    appendMessage(
+                        ChatMessage(
+                            isUser = false,
+                            text = summary,
+                            toolBadge = if (selfModify) "Antigravity Self-Upgrade" else "Antigravity Host"
+                        )
+                    )
+                    showBanner(summary.take(65))
+                    if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
+                        liveClient.sendTextTurn(
+                            "[REMOTE ANTIGRAVITY RESULT] Goal '$goal' completed: $summary" +
+                                if (res.apkUpdated) " A new self-update APK is ready to install." else ""
+                        )
+                    }
+                    if (selfModify && res.apkUpdated) {
+                        installLatestSelfUpdate()
+                    }
+                }.onFailure { err ->
+                    val msg = err.message ?: "Remote task timed out"
+                    _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                    showBanner(msg.take(65))
+                }
+            }
+        }
+
+        return org.json.JSONObject()
+            .put("status", "delegated_to_antigravity")
+            .put("self_modify", selfModify)
+            .put("goal", goal)
+    }
+
+    fun applyBridgeFromDebugIntent(url: String?, token: String?) {
+        if (!BuildConfig.DEBUG) return
+        if (url.isNullOrBlank() && token.isNullOrBlank()) return
+        updateConfig {
+            it.copy(
+                antigravityBridgeUrl = url?.trim()?.ifBlank { it.antigravityBridgeUrl } ?: it.antigravityBridgeUrl,
+                antigravityBridgeToken = token?.trim()?.ifBlank { it.antigravityBridgeToken } ?: it.antigravityBridgeToken
+            )
+        }
+        showBanner("Antigravity Bridge configured (encrypted)")
+    }
+
+    fun delegateAutonomousGoal(goal: String): String {
+        val state = _uiState.value
+        val ownerCtx = if (state.config.personalContextEnabled) {
+            deviceContextProvider.buildCompactLiveContextSnapshot(
+                batteryPercent = state.batteryPercent,
+                isCharging = state.isCharging
+            )
+        } else "Personal context disabled."
+
+        val run = orchestrator.launchAutonomousGoal(
+            goal = goal,
+            role = "Lead Orchestrator",
+            apiKey = state.config.apiKey,
+            modelName = state.config.textModel,
+            safetyLevel = state.config.safetyLevel,
+            ownerContext = ownerCtx,
+            selfRules = state.selfRules.map { it.rule }
+        )
+        showBanner("Orchestrating: ${goal.take(45)}")
+        return run.id
+    }
+
+    fun cancelAgentRun(runId: String) {
+        orchestrator.cancelRun(runId)
+        hapticTick(strong = false)
+    }
+
+    fun cancelAllAgentRuns() {
+        orchestrator.cancelAll()
+        hapticTick(strong = true)
+        showBanner("Stopped all autonomous agents")
+    }
+
+    fun inspectSelfStateJson(): org.json.JSONObject {
+        val state = _uiState.value
+        val p = state.persona
+        val c = state.config
+        return org.json.JSONObject().apply {
+            put("status", "ok")
+            put("current", org.json.JSONObject().apply {
+                put("name", p.name)
+                put("form", p.form.displayName)
+                put("palette", p.palette.displayName)
+                put("accessory", p.accessory.displayName)
+                put("voice", p.voice.apiName)
+                put("customPrompt", p.customPrompt)
+                put("charmBezelMode", c.charmBezelMode)
+                put("hapticsEnabled", c.hapticsEnabled)
+                put("volumeButtonPtt", c.volumeButtonPtt)
+                put("personalContextEnabled", c.personalContextEnabled)
+                put("liveModel", c.liveModel)
+                put("textModel", c.textModel)
+            })
+            put("available_options", org.json.JSONObject().apply {
+                put("form", org.json.JSONArray(AvatarForm.entries.map { it.displayName }))
+                put("palette", org.json.JSONArray(AvatarPalette.entries.map { it.displayName }))
+                put("accessory", org.json.JSONArray(AvatarAccessory.entries.map { it.displayName }))
+                put("voice", org.json.JSONArray(CharmVoice.entries.map { it.apiName }))
+            })
+        }
+    }
+
+    fun updateSelfStateJson(patch: org.json.JSONObject): org.json.JSONObject {
+        val applied = mutableListOf<String>()
+        updatePersona { cur ->
+            var next = cur
+            if (patch.has("name")) {
+                val n = patch.optString("name").trim()
+                if (n.isNotBlank()) {
+                    next = next.copy(name = n.take(24))
+                    applied.add("name=$n")
+                }
+            }
+            if (patch.has("form")) {
+                val f = patch.optString("form").trim()
+                val matched = AvatarForm.entries.firstOrNull {
+                    it.displayName.equals(f, true) || it.name.equals(f, true) ||
+                        it.displayName.contains(f, true) || it.tagline.contains(f, true)
+                }
+                if (matched != null) {
+                    next = next.copy(form = matched)
+                    applied.add("form=${matched.displayName}")
+                }
+            }
+            if (patch.has("palette")) {
+                val pal = patch.optString("palette").trim()
+                val matched = AvatarPalette.entries.firstOrNull {
+                    it.displayName.equals(pal, true) || it.name.equals(pal, true) ||
+                        it.displayName.contains(pal, true) || it.name.contains(pal, true)
+                }
+                if (matched != null) {
+                    next = next.copy(palette = matched)
+                    applied.add("palette=${matched.displayName}")
+                }
+            }
+            if (patch.has("accessory")) {
+                val acc = patch.optString("accessory").trim()
+                val matched = AvatarAccessory.entries.firstOrNull {
+                    it.displayName.equals(acc, true) || it.name.equals(acc, true) ||
+                        it.displayName.contains(acc, true)
+                }
+                if (matched != null) {
+                    next = next.copy(accessory = matched)
+                    applied.add("accessory=${matched.displayName}")
+                }
+            }
+            if (patch.has("voice")) {
+                val v = patch.optString("voice").trim()
+                val matched = CharmVoice.entries.firstOrNull { it.apiName.equals(v, true) }
+                if (matched != null) {
+                    next = next.copy(voice = matched)
+                    applied.add("voice=${matched.apiName}")
+                }
+            }
+            if (patch.has("customPrompt")) {
+                val raw = patch.optString("customPrompt").trim()
+                if (raw.isNotBlank()) {
+                    val safe = LunaSafetyGuard.sanitizeCustomPersonaPrompt(raw)
+                    next = next.copy(customPrompt = safe)
+                    applied.add("customPrompt")
+                }
+            }
+            next
+        }
+
+        updateConfig { cur ->
+            var next = cur
+            if (patch.has("charmBezelMode")) {
+                next = next.copy(charmBezelMode = patch.optBoolean("charmBezelMode", cur.charmBezelMode))
+                applied.add("charmBezelMode=${next.charmBezelMode}")
+            }
+            if (patch.has("hapticsEnabled")) {
+                next = next.copy(hapticsEnabled = patch.optBoolean("hapticsEnabled", cur.hapticsEnabled))
+                applied.add("hapticsEnabled=${next.hapticsEnabled}")
+            }
+            if (patch.has("volumeButtonPtt")) {
+                next = next.copy(volumeButtonPtt = patch.optBoolean("volumeButtonPtt", cur.volumeButtonPtt))
+                applied.add("volumeButtonPtt=${next.volumeButtonPtt}")
+            }
+            if (patch.has("personalContextEnabled")) {
+                next = next.copy(personalContextEnabled = patch.optBoolean("personalContextEnabled", cur.personalContextEnabled))
+                applied.add("personalContextEnabled=${next.personalContextEnabled}")
+            }
+            if (patch.has("liveModel")) {
+                val m = patch.optString("liveModel").trim()
+                if (m.isNotBlank()) {
+                    next = next.copy(liveModel = m)
+                    applied.add("liveModel=$m")
+                }
+            }
+            if (patch.has("textModel")) {
+                val m = patch.optString("textModel").trim()
+                if (m.isNotBlank()) {
+                    next = next.copy(textModel = m)
+                    applied.add("textModel=$m")
+                }
+            }
+            next
+        }
+
+        hapticTick(strong = true)
+        return org.json.JSONObject()
+            .put("status", if (applied.isNotEmpty()) "updated" else "no_matching_fields")
+            .put("applied", org.json.JSONArray(applied))
+            .put("current", inspectSelfStateJson().optJSONObject("current"))
+    }
+
+    fun addSelfRule(rule: String): Boolean {
+        val clean = rule.trim().take(240)
+        if (clean.isBlank()) return false
+        val check = LunaSafetyGuard.checkPromptSafety(clean)
+        if (!check.safe) {
+            showBanner(check.reason ?: "Blocked by AI Safety Shield")
+            return false
+        }
+        val updated = _uiState.value.selfRules + LunaSelfRule(rule = clean)
+        storage.saveSelfRules(updated)
+        _uiState.update { it.copy(selfRules = updated) }
+        return true
+    }
+
+    fun deleteSelfRule(id: String) {
+        val updated = _uiState.value.selfRules.filterNot { it.id == id }
+        storage.saveSelfRules(updated)
+        _uiState.update { it.copy(selfRules = updated) }
+    }
+
+    private fun upgradeMiniAppByTitle(titleQuery: String, improvement: String): Boolean {
+        val target = _uiState.value.miniApps.firstOrNull {
+            it.title.contains(titleQuery, ignoreCase = true)
+        } ?: return false
+        val state = _uiState.value
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGeneratingMiniApp = true, mood = AvatarMood.THINKING) }
+            showBanner("Upgrading ${target.title}...")
+            val res = liveClient.upgradeMiniApp(
+                apiKey = state.config.apiKey,
+                modelName = state.config.textModel,
+                existing = target,
+                improvementRequest = improvement,
+                safetyLevel = state.config.safetyLevel
+            )
+            res.onSuccess { upgraded ->
+                val updated = _uiState.value.miniApps.filterNot { it.id == upgraded.id } + upgraded
+                storage.saveUserMiniApps(updated)
+                _uiState.update {
+                    it.copy(
+                        isGeneratingMiniApp = false,
+                        miniApps = updated,
+                        activeMiniApp = upgraded
+                    )
+                }
+                hapticTick(strong = true)
+                showBanner("Upgraded: ${upgraded.title}")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isGeneratingMiniApp = false, miniAppError = err.message) }
+                showBanner("Upgrade failed: ${err.message?.take(55)}")
+            }
+        }
+        return true
+    }
+
+    suspend fun analyzeMiniAppCameraFrame(jpegBytes: ByteArray, prompt: String): String {
+        val state = _uiState.value
+        return liveClient.analyzeMiniAppCameraFrame(
+            apiKey = state.config.apiKey,
+            modelName = state.config.textModel,
+            jpegBytes = jpegBytes,
+            prompt = prompt,
+            safetyLevel = state.config.safetyLevel
+        ).getOrElse { err ->
+            """{"found":false,"error":"${(err.message ?: "vision_error").replace("\"", "'").take(90)}"}"""
+        }
+    }
+
+    fun saveMiniAppScopedData(appId: String, key: String, value: String) {
+        storage.saveMiniAppScopedData(appId, key, value)
+    }
+
+    fun loadMiniAppScopedData(appId: String, key: String): String {
+        return storage.loadMiniAppScopedData(appId, key)
+    }
+
+    fun setSafetyLevel(level: SafetyLevel) {
+        hapticTick(strong = false)
+        updateConfig { it.copy(safetyLevel = level) }
+        showBanner("AI Safety: ${level.displayName}")
+    }
+
+    fun hapticDuration(ms: Long) {
+        if (!_uiState.value.config.hapticsEnabled) return
+        val ctx = getApplication<Application>()
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (ctx.getSystemService(VibratorManager::class.java))?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.getSystemService(Vibrator::class.java)
+        } ?: return
+        runCatching {
+            vibrator.vibrate(VibrationEffect.createOneShot(ms.coerceIn(10L, 300L), 160))
+        }
+    }
+
+    fun applyApiKeyFromDebugIntent(apiKey: String) {
+        if (!BuildConfig.DEBUG || apiKey.isBlank()) return
+        updateConfig { it.copy(apiKey = apiKey.trim()) }
+        showBanner("Gemini API key configured (encrypted)")
+    }
+
+    private fun awardBondXp(delta: Int) {
+        val oldLevel = _uiState.value.persona.bondLevel
+        val next = _uiState.value.persona.copy(bondXp = _uiState.value.persona.bondXp + delta)
+        storage.savePersona(next)
+        _uiState.update { it.copy(persona = next) }
+        if (next.bondLevel > oldLevel) {
+            hapticTick(strong = true)
+            showBanner("${next.name} reached Bond Level ${next.bondLevel}! New accessory unlocked!")
+            setTemporaryMood(AvatarMood.EXCITED, 5000L)
+        }
+    }
+
+    private fun appendMessage(msg: ChatMessage) {
+        _uiState.update { state ->
+            val updated = state.messages + msg
+            storage.saveMessages(updated)
+            state.copy(messages = updated)
+        }
+    }
+
+    private fun runLiveCrossSourceLookup(query: String, dateHint: String): org.json.JSONObject {
+        val st = _uiState.value
+        val bridgeReady = st.config.antigravityBridgeUrl.isNotBlank() &&
+            st.config.antigravityBridgeToken.isNotBlank()
+        val token = resolveFreshGoogleAccessToken()
+        val q = "$query $dateHint".trim()
+        val cal = deviceContextProvider.getUpcomingCalendarJson(daysAhead = 14)
+        val notifs = deviceContextProvider.getRecentNotificationsJson(limit = 20)
+        val gmail = if (token.isNotBlank()) workspaceBridge.searchGmail(token, q.ifBlank { "in:inbox" }, 6) else null
+        val drive = if (token.isNotBlank() && query.isNotBlank()) workspaceBridge.searchGoogleDrive(token, query, 5) else null
+        val tasksArr = org.json.JSONArray()
+        st.tasks.filter { !it.completed }.forEach { t ->
+            tasksArr.put(org.json.JSONObject().put("title", t.title).put("due", t.dueHint))
+        }
+        return org.json.JSONObject()
+            .put("status", "ok")
+            .put("calendar", cal)
+            .put("notifications", notifs)
+            .put("tasks", tasksArr)
+            .put("gmail", gmail ?: org.json.JSONObject().put("status", "not_signed_in"))
+            .put("drive", drive ?: org.json.JSONObject().put("status", "not_signed_in"))
+            .put("antigravity_bridge_available", bridgeReady)
+            .put(
+                "guidance",
+                if (bridgeReady) "Cross-check all sources above. If results are empty or deeper Workspace/desktop context could help, call delegate_to_antigravity before concluding."
+                else "Cross-check all sources above and state clearly which sources were checked."
+            )
+    }
+
+    private fun flushInputTranscript() {
+        val text = synchronized(transcriptLock) {
+            val s = inputTranscriptBuf.toString().trim()
+            inputTranscriptBuf.clear()
+            s
+        }
+        if (text.isNotBlank()) {
+            appendMessage(ChatMessage(isUser = true, text = text))
+        }
+    }
+
+    private fun flushOutputTranscript() {
+        val text = synchronized(transcriptLock) {
+            val s = outputTranscriptBuf.toString().trim()
+            outputTranscriptBuf.clear()
+            s
+        }
+        if (text.isNotBlank()) {
+            appendMessage(ChatMessage(isUser = false, text = text))
+        }
+    }
+
+    private fun setTemporaryMood(mood: AvatarMood, durationMs: Long) {
+        moodResetJob?.cancel()
+        _uiState.update { it.copy(mood = mood) }
+        moodResetJob = viewModelScope.launch {
+            delay(durationMs)
+            _uiState.update { state ->
+                val base = when {
+                    state.liveState == LiveConnectionState.CONNECTED -> AvatarMood.LISTENING
+                    state.isCharging -> AvatarMood.CHARGING
+                    else -> AvatarMood.CALM
+                }
+                state.copy(mood = base)
+            }
+        }
+    }
+
+    private fun showBanner(text: String) {
+        bannerResetJob?.cancel()
+        _uiState.update { it.copy(statusBanner = text) }
+        bannerResetJob = viewModelScope.launch {
+            delay(3600L)
+            _uiState.update { it.copy(statusBanner = null) }
+        }
+    }
+
+    fun hapticTick(strong: Boolean) {
+        if (!_uiState.value.config.hapticsEnabled) return
+        val ctx = getApplication<Application>()
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (ctx.getSystemService(VibratorManager::class.java))?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.getSystemService(Vibrator::class.java)
+        } ?: return
+        val effect = if (strong) {
+            VibrationEffect.createOneShot(32L, 190)
+        } else {
+            VibrationEffect.createOneShot(14L, 95)
+        }
+        runCatching { vibrator.vibrate(effect) }
+    }
+
+    fun setOutputVolume(fraction: Float) {
+        audioEngine.setOutputVolume(fraction)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        orchestrator.cancelAll()
+        liveClient.disconnect()
+        audioEngine.release()
+        motionEngine.stop()
+    }
+}
