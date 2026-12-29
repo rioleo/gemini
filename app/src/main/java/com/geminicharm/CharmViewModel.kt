@@ -21,6 +21,7 @@ import com.geminicharm.data.CharmStorage
 import com.geminicharm.live.GeminiLiveCallbacks
 import com.geminicharm.live.GeminiLiveClient
 import com.geminicharm.model.AgentRun
+import com.geminicharm.model.AgentRunStatus
 import com.geminicharm.model.AvatarAccessory
 import com.geminicharm.model.AvatarForm
 import com.geminicharm.model.AvatarMood
@@ -40,6 +41,8 @@ import com.geminicharm.safety.SafetyLevel
 import com.geminicharm.sensors.CharmMotionEngine
 import com.geminicharm.tools.CharmToolExecutor
 import com.geminicharm.tools.LunaActionEngine
+import com.geminicharm.ui.avatar.SemanticStarFieldAnalyzer
+import com.geminicharm.ui.avatar.StarFieldContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,7 +86,8 @@ data class CharmUiState(
     val appSigningSha1: String = "",
     val bridgeStatus: String? = null,
     val isBridgeBusy: Boolean = false,
-    val selfRules: List<LunaSelfRule> = emptyList()
+    val selfRules: List<LunaSelfRule> = emptyList(),
+    val starFieldContext: StarFieldContext = StarFieldContext()
 )
 
 class CharmViewModel(application: Application) : AndroidViewModel(application) {
@@ -131,7 +135,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             _audioLevels.update { it.copy(outputLevel = lvl) }
             val speaking = lvl > 0.04f
             if (speaking != _uiState.value.isModelSpeaking) {
-                _uiState.update { state ->
+                updateVisualState { state ->
                     state.copy(
                         isModelSpeaking = speaking,
                         mood = if (speaking) AvatarMood.SPEAKING
@@ -235,7 +239,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 state: LiveConnectionState,
                 errorMessage: String?
             ) {
-                _uiState.update { current ->
+                updateVisualState { current ->
                     val nextMood = when (state) {
                         LiveConnectionState.CONNECTING -> AvatarMood.THINKING
                         LiveConnectionState.CONNECTED -> if (current.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
@@ -273,7 +277,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             override fun onInterrupted() {
                 audioEngine.interruptPlayback()
                 flushOutputTranscript()
-                _uiState.update { it.copy(isModelSpeaking = false, mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM) }
+                updateVisualState { it.copy(isModelSpeaking = false, mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM) }
             }
 
             override fun onInputTranscript(text: String) {
@@ -281,7 +285,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     inputTranscriptBuf.append(text)
                     inputTranscriptBuf.toString().trim()
                 }
-                _uiState.update { it.copy(liveCaption = snap) }
+                updateVisualState { it.copy(liveCaption = snap) }
             }
 
             override fun onOutputTranscript(text: String) {
@@ -291,14 +295,14 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     outputTranscriptBuf.append(text)
                     outputTranscriptBuf.toString().trim()
                 }
-                _uiState.update { it.copy(liveCaption = snap) }
+                updateVisualState { it.copy(liveCaption = snap) }
             }
 
             override fun onTurnComplete() {
                 flushInputTranscript()
                 flushOutputTranscript()
                 awardBondXp(6)
-                _uiState.update {
+                updateVisualState(bumpTurn = true) {
                     it.copy(
                         isModelSpeaking = false,
                         mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
@@ -321,6 +325,17 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        updateVisualState { it }
+        viewModelScope.launch {
+            var lastRunningCount = 0
+            agentRuns.collect { runs ->
+                val runningCount = runs.count { it.status == AgentRunStatus.RUNNING }
+                if (runningCount != lastRunningCount) {
+                    lastRunningCount = runningCount
+                    updateVisualState { it }
+                }
+            }
+        }
         viewModelScope.launch {
             motionEngine.motionState.collect { motion ->
                 val current = _uiState.value
@@ -338,7 +353,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     motion.isCharging != current.isCharging ||
                     motion.batteryPercent != current.batteryPercent
                 ) {
-                    _uiState.update {
+                    updateVisualState {
                         it.copy(
                             mood = overrideMood,
                             isCharging = motion.isCharging,
@@ -372,7 +387,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         if (state.isLockedByBiometric || state.isPttHeld) return
         if (state.config.apiKey.isBlank()) {
-            _uiState.update {
+            updateVisualState {
                 it.copy(
                     errorMessage = "Tap Settings (top right) to add your Gemini API key.",
                     mood = AvatarMood.CURIOUS
@@ -384,7 +399,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
         hapticTick(strong = true)
         audioEngine.interruptPlayback()
-        _uiState.update {
+        updateVisualState {
             it.copy(
                 isPttHeld = true,
                 isModelSpeaking = false,
@@ -407,7 +422,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
             liveClient.sendActivityEnd()
         }
-        _uiState.update {
+        updateVisualState {
             it.copy(
                 isPttHeld = false,
                 mood = if (it.liveState == LiveConnectionState.CONNECTED) AvatarMood.THINKING else AvatarMood.CALM
@@ -493,7 +508,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleCameraVision() {
         hapticTick(strong = false)
-        _uiState.update { it.copy(cameraVisionEnabled = !it.cameraVisionEnabled) }
+        updateVisualState { it.copy(cameraVisionEnabled = !it.cameraVisionEnabled) }
     }
 
     fun switchCameraFacing() {
@@ -543,7 +558,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isSendingText = true, mood = AvatarMood.THINKING) }
+            updateVisualState { it.copy(isSendingText = true, mood = AvatarMood.THINKING) }
             val result = liveClient.sendQuickTextRest(
                 apiKey = state.config.apiKey,
                 modelName = state.config.textModel,
@@ -811,7 +826,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearHistory() {
         storage.saveMessages(emptyList())
-        _uiState.update { it.copy(messages = emptyList()) }
+        updateVisualState(bumpTurn = true) { it.copy(messages = emptyList(), liveCaption = "") }
     }
 
     fun reportMinigameScore(score: Int, xpReward: Int = 5) {
@@ -1302,7 +1317,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun appendMessage(msg: ChatMessage) {
-        _uiState.update { state ->
+        updateVisualState(bumpTurn = true) { state ->
             val updated = state.messages + msg
             storage.saveMessages(updated)
             state.copy(messages = updated)
@@ -1362,10 +1377,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun setTemporaryMood(mood: AvatarMood, durationMs: Long) {
         moodResetJob?.cancel()
-        _uiState.update { it.copy(mood = mood) }
+        updateVisualState { it.copy(mood = mood) }
         moodResetJob = viewModelScope.launch {
             delay(durationMs)
-            _uiState.update { state ->
+            updateVisualState { state ->
                 val base = when {
                     state.liveState == LiveConnectionState.CONNECTED -> AvatarMood.LISTENING
                     state.isCharging -> AvatarMood.CHARGING
@@ -1373,6 +1388,30 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 state.copy(mood = base)
             }
+        }
+    }
+
+    private inline fun updateVisualState(
+        bumpTurn: Boolean = false,
+        crossinline transform: (CharmUiState) -> CharmUiState
+    ) {
+        val activeRuns = orchestrator.runs.value.count { it.status == AgentRunStatus.RUNNING }
+        _uiState.update { current ->
+            val next = transform(current)
+            val nextStarCtx = SemanticStarFieldAnalyzer.analyze(
+                messages = next.messages,
+                liveCaption = next.liveCaption,
+                mood = next.mood,
+                liveState = next.liveState,
+                isPttHeld = next.isPttHeld,
+                isModelSpeaking = next.isModelSpeaking,
+                cameraVisionEnabled = next.cameraVisionEnabled,
+                activeAgentRuns = activeRuns,
+                hasError = !next.errorMessage.isNullOrBlank(),
+                previous = next.starFieldContext,
+                bumpTurn = bumpTurn
+            )
+            next.copy(starFieldContext = nextStarCtx)
         }
     }
 

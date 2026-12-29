@@ -685,6 +685,7 @@ private fun LunaAvatarLayer(
         motion = motion,
         onPetAvatar = onPetAvatar,
         onDoubleTapVision = onDoubleTapVision,
+        starFieldContext = state.starFieldContext,
         modifier = Modifier.fillMaxSize()
     )
 }
