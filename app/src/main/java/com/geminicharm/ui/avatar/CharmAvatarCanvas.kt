@@ -39,7 +39,8 @@ fun CharmAvatarCanvas(
     onPetAvatar: () -> Unit,
     onDoubleTapVision: () -> Unit,
     modifier: Modifier = Modifier,
-    starFieldContext: StarFieldContext = StarFieldContext()
+    starFieldContext: StarFieldContext = StarFieldContext(),
+    centerYFraction: Float = 0.43f
 ) {
     val sim = remember { StarFieldSimState(persona.form) }
     sim.ensureForm(persona.form)
@@ -50,6 +51,7 @@ fun CharmAvatarCanvas(
     val latestOutputLevel by rememberUpdatedState(outputLevel)
     val latestMotion by rememberUpdatedState(motion)
     val latestContext by rememberUpdatedState(starFieldContext)
+    val latestCenterYFraction by rememberUpdatedState(centerYFraction)
 
     var frameTick by remember { mutableLongStateOf(0L) }
 
@@ -70,7 +72,8 @@ fun CharmAvatarCanvas(
                     inputLevel = latestInputLevel,
                     outputLevel = latestOutputLevel,
                     motion = latestMotion,
-                    context = latestContext
+                    context = latestContext,
+                    targetCenterYFraction = latestCenterYFraction
                 )
                 frameTick++
             }

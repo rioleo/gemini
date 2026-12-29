@@ -64,6 +64,8 @@ data class CharmUiState(
     val isModelSpeaking: Boolean = false,
     val mood: AvatarMood = AvatarMood.CALM,
     val liveCaption: String = "",
+    val speakerTranscript: String = "",
+    val lunaTranscript: String = "",
     val statusBanner: String? = null,
     val errorMessage: String? = null,
     val cameraVisionEnabled: Boolean = false,
@@ -285,7 +287,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     inputTranscriptBuf.append(text)
                     inputTranscriptBuf.toString().trim()
                 }
-                updateVisualState { it.copy(liveCaption = snap) }
+                updateVisualState { it.copy(liveCaption = snap, speakerTranscript = snap) }
             }
 
             override fun onOutputTranscript(text: String) {
@@ -295,7 +297,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     outputTranscriptBuf.append(text)
                     outputTranscriptBuf.toString().trim()
                 }
-                updateVisualState { it.copy(liveCaption = snap) }
+                updateVisualState { it.copy(liveCaption = snap, lunaTranscript = snap) }
             }
 
             override fun onTurnComplete() {
@@ -404,6 +406,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 isPttHeld = true,
                 isModelSpeaking = false,
                 errorMessage = null,
+                speakerTranscript = "",
                 mood = AvatarMood.LISTENING
             )
         }
@@ -826,7 +829,14 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearHistory() {
         storage.saveMessages(emptyList())
-        updateVisualState(bumpTurn = true) { it.copy(messages = emptyList(), liveCaption = "") }
+        updateVisualState(bumpTurn = true) {
+            it.copy(
+                messages = emptyList(),
+                liveCaption = "",
+                speakerTranscript = "",
+                lunaTranscript = ""
+            )
+        }
     }
 
     fun reportMinigameScore(score: Int, xpReward: Int = 5) {
@@ -1320,7 +1330,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         updateVisualState(bumpTurn = true) { state ->
             val updated = state.messages + msg
             storage.saveMessages(updated)
-            state.copy(messages = updated)
+            state.copy(
+                messages = updated,
+                speakerTranscript = if (msg.isUser) msg.text else state.speakerTranscript,
+                lunaTranscript = if (!msg.isUser && msg.toolBadge != "Agent Action") msg.text else state.lunaTranscript
+            )
         }
     }
 

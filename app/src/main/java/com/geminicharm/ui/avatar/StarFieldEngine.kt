@@ -121,6 +121,7 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
     var parallaxY = 0f
     var yawTilt = 0f
     var pitchTilt = 0f
+    var centerYFrac = 0.43f
 
     // Smoothly damped semantic sentiment & conversational context channels
     var valence = 0f
@@ -198,7 +199,8 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         inputLevel: Float,
         outputLevel: Float,
         motion: MotionState,
-        context: StarFieldContext
+        context: StarFieldContext,
+        targetCenterYFraction: Float = 0.43f
     ) {
         val dt = dtRaw.coerceIn(0.001f, 0.05f)
 
@@ -239,6 +241,7 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         parallaxY = damp(parallaxY, targetTiltY, 6.5f, dt)
         yawTilt = damp(yawTilt, targetYawTilt, 6.0f, dt)
         pitchTilt = damp(pitchTilt, targetPitchTilt, 6.0f, dt)
+        centerYFrac = damp(centerYFrac, targetCenterYFraction.coerceIn(0.28f, 0.50f), 5.5f, dt)
 
         // Exponentially damp semantic sentiment & topic blend weights
         valence = damp(valence, context.valence, 2.2f, dt)
@@ -387,7 +390,7 @@ internal fun DrawScope.renderStarField(
     val floatX = cos(sim.breathAngle * 0.5f + sim.pitchPhase) * floatAmpX
     val center = Offset(
         x = size.width * 0.5f + sim.parallaxX + floatX,
-        y = size.height * 0.43f + sim.parallaxY + floatY
+        y = size.height * sim.centerYFrac + sim.parallaxY + floatY
     )
 
     val isListening = mood == AvatarMood.LISTENING || sim.smoothInput > 0.04f

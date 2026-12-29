@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -93,6 +94,7 @@ import com.geminicharm.assist.CharmWakeToken
 import com.geminicharm.model.LiveConnectionState
 import com.geminicharm.model.MotionState
 import com.geminicharm.ui.avatar.CharmAvatarCanvas
+import com.geminicharm.ui.avatar.LiveTranscriptVisualizer
 import com.geminicharm.ui.miniapps.LunaAppsHubSheet
 import com.geminicharm.ui.miniapps.LunaMiniAppRunner
 import com.geminicharm.ui.sheets.HistoryDrawer
@@ -664,6 +666,7 @@ private fun LunaAvatarLayer(
     state: CharmUiState,
     motionFlow: StateFlow<MotionState>,
     audioLevelsFlow: StateFlow<AudioLevelState>,
+    centerYFraction: Float,
     onPetAvatar: () -> Unit,
     onDoubleTapVision: () -> Unit
 ) {
@@ -686,6 +689,7 @@ private fun LunaAvatarLayer(
         onPetAvatar = onPetAvatar,
         onDoubleTapVision = onDoubleTapVision,
         starFieldContext = state.starFieldContext,
+        centerYFraction = centerYFraction,
         modifier = Modifier.fillMaxSize()
     )
 }
@@ -708,6 +712,7 @@ private fun CharmMainStage(
 ) {
     val palette = state.persona.palette
     var showVolumeSlider by remember { mutableStateOf(false) }
+    var showTranscriptVisualizer by remember { mutableStateOf(true) }
     val pttScale by animateFloatAsState(
         targetValue = if (state.isPttHeld) 1.14f else 1.0f,
         label = "ptt_scale"
@@ -723,11 +728,12 @@ private fun CharmMainStage(
             state = state,
             motionFlow = motionFlow,
             audioLevelsFlow = audioLevelsFlow,
+            centerYFraction = if (showTranscriptVisualizer) 0.34f else 0.43f,
             onPetAvatar = onPetAvatar,
             onDoubleTapVision = onToggleVision
         )
 
-        // Minimal top-right bar: Quick Volume control + Settings ONLY
+        // Minimal top-right bar: Transcript Visualizer toggle, Quick Volume, Settings
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -737,6 +743,29 @@ private fun CharmMainStage(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                IconButton(
+                    onClick = { showTranscriptVisualizer = !showTranscriptVisualizer },
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (showTranscriptVisualizer) palette.primary.copy(alpha = 0.25f)
+                            else Color(0xFF141826).copy(alpha = 0.8f)
+                        )
+                        .border(
+                            1.dp,
+                            if (showTranscriptVisualizer) palette.primary else Color(0xFF252C44),
+                            CircleShape
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Subtitles,
+                        contentDescription = "Toggle Transcript Visualizer",
+                        tint = if (showTranscriptVisualizer) palette.core else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 IconButton(
                     onClick = {
                         onRefreshVolume()
@@ -840,16 +869,35 @@ private fun CharmMainStage(
             )
         }
 
-        // Bottom HUD: Unmistakable PTT status + Single Hold-to-Talk Mic Button
+        // Bottom HUD: Dual Speaker/Luna Transcript Visualizer + PTT status + Hold-to-Talk Mic
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 26.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AnimatedVisibility(
+                visible = showTranscriptVisualizer,
+                enter = fadeIn() + slideInVertically { it / 3 },
+                exit = fadeOut() + slideOutVertically { it / 3 }
+            ) {
+                LiveTranscriptVisualizer(
+                    speakerTranscript = state.speakerTranscript,
+                    lunaTranscript = state.lunaTranscript,
+                    lunaName = state.persona.name,
+                    palette = palette,
+                    mood = state.mood,
+                    liveState = state.liveState,
+                    isPttHeld = state.isPttHeld,
+                    isModelSpeaking = state.isModelSpeaking,
+                    starFieldContext = state.starFieldContext,
+                    audioLevelsFlow = audioLevelsFlow
+                )
+            }
+
             val statusText = when {
                 state.errorMessage != null -> state.errorMessage
                 state.isPttHeld && state.liveState == LiveConnectionState.CONNECTING -> "CONNECTING — KEEP HOLDING"
