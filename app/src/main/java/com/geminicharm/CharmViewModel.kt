@@ -164,7 +164,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 val updated = listOf(task) + _uiState.value.tasks
                 storage.saveTasks(updated)
                 _uiState.update { it.copy(tasks = updated) }
-                awardBondXp(10)
             }
         },
         onCompleteTask = { query ->
@@ -181,7 +180,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(tasks = updated)
                 } else state
             }
-            if (matched) awardBondXp(15)
             matched
         },
         onRememberFact = { fact ->
@@ -190,7 +188,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     .filterNot { it.key.equals(fact.key, ignoreCase = true) } + fact
                 storage.saveMemories(updated)
                 _uiState.update { it.copy(memories = updated) }
-                awardBondXp(8)
             }
         },
         onSetMood = { mood -> setTemporaryMood(mood, 6000L) },
@@ -303,7 +300,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             override fun onTurnComplete() {
                 flushInputTranscript()
                 flushOutputTranscript()
-                awardBondXp(6)
                 updateVisualState(bumpTurn = true) {
                     it.copy(
                         isModelSpeaking = false,
@@ -505,7 +501,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             showBanner("Interrupted — listening")
             return
         }
-        awardBondXp(1)
         setTemporaryMood(AvatarMood.CURIOUS, 1800L)
     }
 
@@ -542,7 +537,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val clean = prompt.trim()
         if (clean.isBlank()) return
         appendMessage(ChatMessage(isUser = true, text = clean))
-        awardBondXp(5)
 
         val state = _uiState.value
         if (state.liveState == LiveConnectionState.CONNECTED) {
@@ -787,7 +781,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setPersonaAccessory(accessory: AvatarAccessory) {
-        if (!_uiState.value.persona.isAccessoryUnlocked(accessory)) return
         hapticTick(strong = false)
         updatePersona { it.copy(accessory = accessory) }
     }
@@ -803,7 +796,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val updated = listOf(CharmTask(title = clean)) + _uiState.value.tasks
         storage.saveTasks(updated)
         _uiState.update { it.copy(tasks = updated) }
-        awardBondXp(4)
     }
 
     fun toggleTaskCompleted(id: String) {
@@ -839,12 +831,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun reportMinigameScore(score: Int, xpReward: Int = 5) {
+    fun reportMinigameScore(score: Int) {
         if (score > _uiState.value.pinballHighScore) {
             storage.savePinballHighScore(score)
             _uiState.update { it.copy(pinballHighScore = score) }
         }
-        awardBondXp(xpReward)
     }
 
     fun generateAndLaunchMiniApp(prompt: String) {
@@ -879,7 +870,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         activeMiniApp = app
                     )
                 }
-                awardBondXp(20)
                 hapticTick(strong = true)
                 showBanner("Created Mini-App: ${app.title}")
             }.onFailure { err ->
@@ -1312,18 +1302,6 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         if (!BuildConfig.DEBUG || apiKey.isBlank()) return
         updateConfig { it.copy(apiKey = apiKey.trim()) }
         showBanner("Gemini API key configured (encrypted)")
-    }
-
-    private fun awardBondXp(delta: Int) {
-        val oldLevel = _uiState.value.persona.bondLevel
-        val next = _uiState.value.persona.copy(bondXp = _uiState.value.persona.bondXp + delta)
-        storage.savePersona(next)
-        _uiState.update { it.copy(persona = next) }
-        if (next.bondLevel > oldLevel) {
-            hapticTick(strong = true)
-            showBanner("${next.name} reached Bond Level ${next.bondLevel}! New accessory unlocked!")
-            setTemporaryMood(AvatarMood.EXCITED, 5000L)
-        }
     }
 
     private fun appendMessage(msg: ChatMessage) {

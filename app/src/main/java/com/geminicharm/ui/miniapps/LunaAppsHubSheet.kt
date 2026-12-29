@@ -66,7 +66,7 @@ fun LunaAppsHubSheet(
     onLaunchMiniApp: (LunaMiniApp) -> Unit,
     onDeleteMiniApp: (String) -> Unit,
     onHaptic: (Boolean) -> Unit,
-    onScoreEarned: (Int, Int) -> Unit,
+    onScoreEarned: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
     var section by remember { mutableStateOf(HubSection.MINI_APPS) }

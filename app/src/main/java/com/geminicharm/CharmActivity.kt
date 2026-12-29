@@ -369,7 +369,7 @@ class CharmActivity : AppCompatActivity() {
                                 },
                                 onDeleteMiniApp = { viewModel.deleteMiniApp(it) },
                                 onHaptic = { viewModel.hapticTick(it) },
-                                onScoreEarned = { score, xp -> viewModel.reportMinigameScore(score, xp) },
+                                onScoreEarned = { score -> viewModel.reportMinigameScore(score) },
                                 onDismiss = { overlay = ActiveOverlay.NONE }
                             )
                         }

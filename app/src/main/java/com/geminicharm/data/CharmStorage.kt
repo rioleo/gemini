@@ -113,8 +113,7 @@ class CharmStorage(context: Context) {
             palette = palette,
             accessory = accessory,
             voice = voice,
-            customPrompt = effectivePrompt,
-            bondXp = prefs.getInt(KEY_BOND_XP, 25)
+            customPrompt = effectivePrompt
         )
     }
 
@@ -126,7 +125,6 @@ class CharmStorage(context: Context) {
             .putString(KEY_ACCESSORY, persona.accessory.name)
             .putString(KEY_VOICE, persona.voice.name)
             .putString(KEY_CUSTOM_PROMPT, persona.customPrompt)
-            .putInt(KEY_BOND_XP, persona.bondXp)
             .apply()
     }
 
@@ -353,7 +351,6 @@ class CharmStorage(context: Context) {
         private const val KEY_ACCESSORY = "persona_accessory"
         private const val KEY_VOICE = "persona_voice"
         private const val KEY_CUSTOM_PROMPT = "persona_prompt"
-        private const val KEY_BOND_XP = "bond_xp"
         private const val KEY_MESSAGES = "chat_messages"
         private const val KEY_TASKS = "charm_tasks"
         private const val KEY_MEMORIES = "memory_facts"

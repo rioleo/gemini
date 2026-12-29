@@ -56,12 +56,12 @@ enum class AvatarPalette(
     )
 }
 
-enum class AvatarAccessory(val displayName: String, val unlockLevel: Int) {
-    NONE("Clean", 1),
-    SPARKLE_HALO("Orbital Ring", 1),
-    STAR_GLASSES("HUD Visor", 1),
-    CYBER_HEADPHONES("Comms Rig", 1),
-    ROYAL_CROWN("Apex Crest", 1)
+enum class AvatarAccessory(val displayName: String) {
+    NONE("Clean"),
+    SPARKLE_HALO("Orbital Ring"),
+    STAR_GLASSES("HUD Visor"),
+    CYBER_HEADPHONES("Comms Rig"),
+    ROYAL_CROWN("Apex Crest")
 }
 
 enum class AvatarMood {
@@ -133,17 +133,8 @@ data class CharmPersona(
     val palette: AvatarPalette = AvatarPalette.GEMINI_SAPPHIRE,
     val accessory: AvatarAccessory = AvatarAccessory.NONE,
     val voice: CharmVoice = CharmVoice.KORE,
-    val customPrompt: String = "Candid, grounded, realist autonomous AI agent. Zero sycophancy or flattery. Push back concisely when an idea has flaws, state trade-offs plainly, and execute reversible actions proactively.",
-    val bondXp: Int = 25
-) {
-    val bondLevel: Int
-        get() = (bondXp / 100) + 1
-
-    val levelProgress: Float
-        get() = (bondXp % 100) / 100f
-
-    fun isAccessoryUnlocked(acc: AvatarAccessory): Boolean = bondLevel >= acc.unlockLevel
-}
+    val customPrompt: String = "Candid, grounded, realist autonomous AI agent. Zero sycophancy or flattery. Push back concisely when an idea has flaws, state trade-offs plainly, and execute reversible actions proactively."
+)
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),

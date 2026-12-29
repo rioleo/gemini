@@ -70,7 +70,7 @@ fun CharmMinigamesSheet(
     palette: AvatarPalette,
     pinballBest: Int,
     onHaptic: (Boolean) -> Unit,
-    onScoreEarned: (Int, Int) -> Unit,
+    onScoreEarned: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
     var activeTab by remember { mutableStateOf(MiniGameTab.SPINNER) }
@@ -124,9 +124,9 @@ fun CharmMinigamesSheet(
             contentAlignment = Alignment.Center
         ) {
             when (activeTab) {
-                MiniGameTab.SPINNER -> FidgetSpinnerGame(palette, onHaptic, onScoreEarned)
+                MiniGameTab.SPINNER -> FidgetSpinnerGame(palette, onHaptic)
                 MiniGameTab.PINBALL -> CharmPinballGame(palette, pinballBest, onHaptic, onScoreEarned)
-                MiniGameTab.PUZZLE -> GlowTilePuzzleGame(palette, onHaptic, onScoreEarned)
+                MiniGameTab.PUZZLE -> GlowTilePuzzleGame(palette, onHaptic)
             }
         }
     }
@@ -135,8 +135,7 @@ fun CharmMinigamesSheet(
 @Composable
 private fun FidgetSpinnerGame(
     palette: AvatarPalette,
-    onHaptic: (Boolean) -> Unit,
-    onScoreEarned: (Int, Int) -> Unit
+    onHaptic: (Boolean) -> Unit
 ) {
     var angle by remember { mutableFloatStateOf(0f) }
     var velocity by remember { mutableFloatStateOf(0f) }
@@ -156,7 +155,6 @@ private fun FidgetSpinnerGame(
                     if (abs(velocity) < 18f) onHaptic(false)
                     if (detent % 6 == 0) {
                         totalSpins++
-                        if (totalSpins % 10 == 0) onScoreEarned(0, 3)
                     }
                 }
             } else {
@@ -267,7 +265,7 @@ private fun CharmPinballGame(
     palette: AvatarPalette,
     pinballBest: Int,
     onHaptic: (Boolean) -> Unit,
-    onScoreEarned: (Int, Int) -> Unit
+    onScoreEarned: (Int) -> Unit
 ) {
     var ballX by remember { mutableFloatStateOf(0.5f) }
     var ballY by remember { mutableFloatStateOf(0.25f) }
@@ -337,7 +335,7 @@ private fun CharmPinballGame(
 
             // Missed ball -> respawn & record high score
             if (ballY > 1.03f) {
-                if (score > 0) onScoreEarned(score, (score / 40).coerceIn(2, 20))
+                if (score > 0) onScoreEarned(score)
                 score = 0
                 ballX = 0.5f
                 ballY = 0.18f
@@ -410,8 +408,7 @@ private fun CharmPinballGame(
 @Composable
 private fun GlowTilePuzzleGame(
     palette: AvatarPalette,
-    onHaptic: (Boolean) -> Unit,
-    onScoreEarned: (Int, Int) -> Unit
+    onHaptic: (Boolean) -> Unit
 ) {
     fun makeShuffled(): List<Int> {
         val board = mutableListOf(1, 2, 3, 4, 5, 6, 7, 8, 0)
@@ -440,7 +437,6 @@ private fun GlowTilePuzzleGame(
     LaunchedEffect(solved) {
         if (solved && moves > 0) {
             onHaptic(true)
-            onScoreEarned(0, 15)
         }
     }
 
