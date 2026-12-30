@@ -114,22 +114,25 @@ class GeminiLiveClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket closed: $code $reason")
+                if (webSocket !== this@GeminiLiveClient.webSocket) return
+                this@GeminiLiveClient.webSocket = null
                 setupCompleted = false
-                if (code != 1000 && reason.isNotBlank()) {
-                    callbacks.onConnectionStateChanged(
-                        LiveConnectionState.ERROR,
-                        "Closed ($code): $reason"
-                    )
-                } else {
-                    callbacks.onConnectionStateChanged(LiveConnectionState.DISCONNECTED)
-                }
+                val (nextState, errMsg) = classifyCloseState(code, reason)
+                callbacks.onConnectionStateChanged(nextState, errMsg)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.e(TAG, "WebSocket failure: ${redactKey(t.message)}")
+                if (webSocket !== this@GeminiLiveClient.webSocket) return
+                this@GeminiLiveClient.webSocket = null
                 setupCompleted = false
+                val rawMsg = redactKey(t.message)
+                if (isBenignInactivityClose(rawMsg)) {
+                    callbacks.onConnectionStateChanged(LiveConnectionState.DISCONNECTED)
+                    return
+                }
                 val msg = buildString {
-                    append(redactKey(t.message))
+                    append(rawMsg)
                     if (response != null) append(" (HTTP ${response.code})")
                 }
                 callbacks.onConnectionStateChanged(LiveConnectionState.ERROR, msg)
@@ -212,8 +215,9 @@ class GeminiLiveClient(
 
     fun disconnect() {
         setupCompleted = false
-        runCatching { webSocket?.close(1000, "User ended session") }
+        val ws = webSocket
         webSocket = null
+        runCatching { ws?.close(1000, "User ended session") }
         callbacks.onConnectionStateChanged(LiveConnectionState.DISCONNECTED)
     }
 
@@ -705,5 +709,29 @@ class GeminiLiveClient(
 
     companion object {
         private const val TAG = "GeminiLiveClient"
+
+        /**
+         * Returns true when a WebSocket close reason or failure message represents a normal
+         * server-side idle/inactivity timeout rather than an actionable error.
+         */
+        internal fun isBenignInactivityClose(reasonOrMessage: String?): Boolean {
+            val normalized = reasonOrMessage?.trim()?.lowercase() ?: return false
+            if (normalized.isEmpty()) return false
+            return normalized.contains("inactivity") ||
+                normalized.contains("idle") ||
+                normalized.contains("session closed") ||
+                normalized.contains("session expired") ||
+                normalized.contains("timed out") ||
+                normalized.contains("timeout")
+        }
+
+        internal fun classifyCloseState(code: Int, reason: String?): Pair<LiveConnectionState, String?> {
+            val trimmedReason = reason?.trim().orEmpty()
+            return if (code != 1000 && code != 1001 && trimmedReason.isNotEmpty() && !isBenignInactivityClose(trimmedReason)) {
+                LiveConnectionState.ERROR to "Closed ($code): $trimmedReason"
+            } else {
+                LiveConnectionState.DISCONNECTED to null
+            }
+        }
     }
 }

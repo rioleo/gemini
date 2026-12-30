@@ -265,23 +265,30 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 state: LiveConnectionState,
                 errorMessage: String?
             ) {
+                val suppressedInactivity = GeminiLiveClient.isBenignInactivityClose(errorMessage)
+                val effectiveState = if (state == LiveConnectionState.ERROR && suppressedInactivity) {
+                    LiveConnectionState.DISCONNECTED
+                } else {
+                    state
+                }
+                val effectiveError = if (suppressedInactivity) null else errorMessage
                 updateVisualState { current ->
-                    val nextMood = when (state) {
+                    val nextMood = when (effectiveState) {
                         LiveConnectionState.CONNECTING -> AvatarMood.THINKING
                         LiveConnectionState.CONNECTED -> if (current.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
                         LiveConnectionState.ERROR -> AvatarMood.SURPRISED
                         LiveConnectionState.DISCONNECTED -> AvatarMood.CALM
                     }
                     current.copy(
-                        liveState = state,
-                        errorMessage = errorMessage,
+                        liveState = effectiveState,
+                        errorMessage = effectiveError,
                         mood = nextMood,
-                        isPttHeld = if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) false else current.isPttHeld,
-                        isModelSpeaking = if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) false else current.isModelSpeaking,
-                        liveCaption = if (state == LiveConnectionState.DISCONNECTED) "" else current.liveCaption
+                        isPttHeld = if (effectiveState == LiveConnectionState.DISCONNECTED || effectiveState == LiveConnectionState.ERROR) false else current.isPttHeld,
+                        isModelSpeaking = if (effectiveState == LiveConnectionState.DISCONNECTED || effectiveState == LiveConnectionState.ERROR) false else current.isModelSpeaking,
+                        liveCaption = if (effectiveState == LiveConnectionState.DISCONNECTED) "" else current.liveCaption
                     )
                 }
-                if (state == LiveConnectionState.DISCONNECTED || state == LiveConnectionState.ERROR) {
+                if (effectiveState == LiveConnectionState.DISCONNECTED || effectiveState == LiveConnectionState.ERROR) {
                     audioEngine.stopRecording()
                     audioEngine.stopPlayback()
                 }
