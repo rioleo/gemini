@@ -373,7 +373,7 @@ class LunaOnDeviceCapabilityTest {
             onCreateMiniApp = {},
             onUpgradeMiniApp = { _, _ -> false },
             onDelegateGoal = { "test-run-id" },
-            onDelegateToAntigravity = { _, _ -> JSONObject().put("status", "delegated_to_antigravity") },
+            onDelegateToAntigravity = { _, _, _, _, _, _, _ -> JSONObject().put("status", "delegated_to_antigravity") },
             onInstallSelfUpdate = { JSONObject().put("status", "downloading_update") },
             onAddSelfRule = { r -> rules.add(r); true },
             onInspectSelfState = { JSONObject().put("status", "ok") },

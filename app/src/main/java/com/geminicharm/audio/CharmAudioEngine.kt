@@ -54,6 +54,15 @@ class CharmAudioEngine(
     private var playbackJob: Job? = null
     private val playbackQueue = LinkedBlockingQueue<ByteArray>(96)
 
+    // Rolling raw 16 kHz 16-bit mono PCM buffer of recent PTT microphone recordings
+    // (up to 20 seconds) so Luna can relay actual audio recordings (e.g. songs, ambient audio)
+    // directly to Antigravity rather than only text transcriptions.
+    private val recentPcmLock = Any()
+    private val recentPcmChunks = ArrayDeque<ByteArray>()
+    private var recentPcmTotalBytes = 0
+    @Volatile
+    private var lastAudioCapturedMs = 0L
+
     @Volatile
     private var isRecording = false
 
@@ -122,7 +131,7 @@ class CharmAudioEngine(
         val bufferSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
 
         val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
             INPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -135,23 +144,23 @@ class CharmAudioEngine(
             return
         }
 
+        // Start a fresh audio capture clip for this PTT turn so music/songs & voice are preserved cleanly
+        synchronized(recentPcmLock) {
+            recentPcmChunks.clear()
+            recentPcmTotalBytes = 0
+        }
+
         val sessionId = record.audioSessionId
         if (AcousticEchoCanceler.isAvailable()) {
             aec = runCatching {
                 AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
             }.getOrNull()
         }
-        if (NoiseSuppressor.isAvailable()) {
-            ns = runCatching {
-                NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-            }.getOrNull()
-        }
-        if (AutomaticGainControl.isAvailable()) {
-            agc = runCatching {
-                AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-            }.getOrNull()
-        }
-        Log.d(TAG, "Recording started: session=$sessionId aec=${aec?.enabled} ns=${ns?.enabled} headset=$isUsingHeadsetOrEarbuds")
+        // Keep NoiseSuppressor disabled during PTT so ambient music/songs ("what's this song?")
+        // are preserved faithfully in the raw WAV recording instead of being filtered out as noise.
+        ns = null
+        agc = null
+        Log.d(TAG, "Recording started: session=$sessionId aec=${aec?.enabled} headset=$isUsingHeadsetOrEarbuds")
 
         audioRecord = record
         isRecording = true
@@ -168,6 +177,7 @@ class CharmAudioEngine(
                         continue
                     }
                     val chunk = buffer.copyOf(read)
+                    appendRecentPcm(chunk)
                     val rms = computeNormalizedRms(chunk)
                     onInputLevel(rms)
                     onPcmChunk(chunk)
@@ -288,6 +298,144 @@ class CharmAudioEngine(
         onOutputLevel(0f)
     }
 
+    private fun appendRecentPcm(chunk: ByteArray) {
+        synchronized(recentPcmLock) {
+            recentPcmChunks.addLast(chunk)
+            recentPcmTotalBytes += chunk.size
+            while (recentPcmTotalBytes > MAX_RECENT_PCM_BYTES && recentPcmChunks.isNotEmpty()) {
+                val dropped = recentPcmChunks.removeFirst()
+                recentPcmTotalBytes -= dropped.size
+            }
+            lastAudioCapturedMs = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Returns true if a usable recent microphone recording (>= 0.4s) was captured within [withinMs].
+     */
+    fun hasRecentAudio(withinMs: Long = 120_000L): Boolean {
+        val now = System.currentTimeMillis()
+        return synchronized(recentPcmLock) {
+            recentPcmTotalBytes >= (INPUT_SAMPLE_RATE * 2 * 4) / 10 &&
+                (now - lastAudioCapturedMs) <= withinMs
+        }
+    }
+
+    /**
+     * Exports the most recent PTT microphone recording (up to 20s) as a standard RIFF/WAVE
+     * 16 kHz 16-bit mono audio file suitable for song identification, speech analysis, or
+     * direct inspection by Antigravity.
+     */
+    fun snapshotRecentAudioWav(): ByteArray? {
+        val pcm: ByteArray = synchronized(recentPcmLock) {
+            if (recentPcmTotalBytes < (INPUT_SAMPLE_RATE * 2 * 3) / 10) return null
+            val out = ByteArray(recentPcmTotalBytes)
+            var offset = 0
+            for (c in recentPcmChunks) {
+                System.arraycopy(c, 0, out, offset, c.size)
+                offset += c.size
+            }
+            out
+        }
+        return encodePcm16MonoToWav(pcm, INPUT_SAMPLE_RATE)
+    }
+
+    private fun encodePcm16MonoToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val channels = 1
+        val bitsPerSample = 16
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = channels * (bitsPerSample / 8)
+        val dataSize = pcm.size
+        val chunkSize = 36 + dataSize
+        val header = ByteArray(44)
+        fun putAscii(pos: Int, text: String) {
+            for (i in text.indices) header[pos + i] = text[i].code.toByte()
+        }
+        fun putIntLE(pos: Int, v: Int) {
+            header[pos] = (v and 0xFF).toByte()
+            header[pos + 1] = ((v ushr 8) and 0xFF).toByte()
+            header[pos + 2] = ((v ushr 16) and 0xFF).toByte()
+            header[pos + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        fun putShortLE(pos: Int, v: Int) {
+            header[pos] = (v and 0xFF).toByte()
+            header[pos + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        putAscii(0, "RIFF")
+        putIntLE(4, chunkSize)
+        putAscii(8, "WAVE")
+        putAscii(12, "fmt ")
+        putIntLE(16, 16) // PCM fmt chunk size
+        putShortLE(20, 1) // AudioFormat = PCM
+        putShortLE(22, channels)
+        putIntLE(24, sampleRate)
+        putIntLE(28, byteRate)
+        putShortLE(32, blockAlign)
+        putShortLE(34, bitsPerSample)
+        putAscii(36, "data")
+        putIntLE(40, dataSize)
+
+        val wav = ByteArray(header.size + pcm.size)
+        System.arraycopy(header, 0, wav, 0, header.size)
+        System.arraycopy(pcm, 0, wav, header.size, pcm.size)
+        return wav
+    }
+
+    /**
+     * Records a clean, uninterrupted ambient room audio clip (e.g. 6s of a song playing nearby)
+     * directly from the hardware microphone with NO noise suppression so music/melody/lyrics
+     * arrive intact at Antigravity even after a quick "what's this song?" PTT tap.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun recordAmbientAudioWav(durationMs: Long = 6_000L): ByteArray? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val clampedMs = durationMs.coerceIn(2_000L, 12_000L)
+            val minBuf = AudioRecord.getMinBufferSize(
+                INPUT_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
+            val record = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            }.getOrNull() ?: return@withContext null
+
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                record.release()
+                return@withContext null
+            }
+
+            val targetBytes = ((INPUT_SAMPLE_RATE * 2L * clampedMs) / 1000L).toInt()
+            val out = java.io.ByteArrayOutputStream(targetBytes)
+            val buf = ByteArray(CHUNK_BYTES)
+            try {
+                record.startRecording()
+                val deadline = System.currentTimeMillis() + clampedMs + 400L
+                while (out.size() < targetBytes && System.currentTimeMillis() < deadline && !isRecording) {
+                    val read = record.read(buf, 0, minOf(buf.size, targetBytes - out.size()))
+                    if (read > 0) {
+                        out.write(buf, 0, read)
+                        onInputLevel(computeNormalizedRms(buf.copyOf(read)))
+                    } else if (read < 0) {
+                        break
+                    }
+                }
+            } finally {
+                onInputLevel(0f)
+                runCatching { record.stop() }
+                runCatching { record.release() }
+            }
+            val pcm = out.toByteArray()
+            if (pcm.size < (INPUT_SAMPLE_RATE * 2 * 4) / 10) return@withContext null
+            encodePcm16MonoToWav(pcm, INPUT_SAMPLE_RATE)
+        }
+
     fun release() {
         stopRecording()
         stopPlayback()
@@ -314,6 +462,7 @@ class CharmAudioEngine(
         const val INPUT_SAMPLE_RATE = 16_000
         const val OUTPUT_SAMPLE_RATE = 24_000
         private const val CHUNK_BYTES = 3200 // 100 ms of 16 kHz 16-bit mono PCM
+        private const val MAX_RECENT_PCM_BYTES = INPUT_SAMPLE_RATE * 2 * 20 // 20s rolling audio clip (~640 KB)
         const val SPEAKER_ECHO_TAIL_MS = 450L
     }
 }

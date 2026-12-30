@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Base64
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -14,10 +15,32 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+
+/**
+ * Optional multimodal media attachments forwarded from Gemini Luna to Antigravity:
+ * - raw 16 kHz WAV recording (user speech + ambient audio/music)
+ * - JPEG camera photo
+ * - short H.264/AAC MP4 clip and/or rolling live JPEG camera frames
+ */
+data class DelegatedMediaBundle(
+    val audioWavBytes: ByteArray? = null,
+    val photoJpegBytes: ByteArray? = null,
+    val videoMp4Bytes: ByteArray? = null,
+    val videoFramesJpeg: List<ByteArray> = emptyList(),
+    val videoFps: Float = 1f
+) {
+    fun summaryLabels(): List<String> = buildList {
+        if (audioWavBytes != null && audioWavBytes.isNotEmpty()) add("audio")
+        if (photoJpegBytes != null && photoJpegBytes.isNotEmpty()) add("photo")
+        if (videoMp4Bytes != null && videoMp4Bytes.isNotEmpty()) add("video")
+        else if (videoFramesJpeg.isNotEmpty()) add("${videoFramesJpeg.size} frames")
+    }
+}
 
 data class BridgeHealth(
     val ok: Boolean,
@@ -60,7 +83,8 @@ class AntigravityBridgeClient(private val context: Context) {
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val healthHttp = http.newBuilder()
@@ -152,7 +176,8 @@ class AntigravityBridgeClient(private val context: Context) {
         goal: String,
         selfModify: Boolean,
         userMessage: String = "",
-        recentContext: String = ""
+        recentContext: String = "",
+        media: DelegatedMediaBundle = DelegatedMediaBundle()
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(token.isNotBlank()) { "Configure Antigravity Bridge Token in Settings first." }
@@ -163,6 +188,27 @@ class AntigravityBridgeClient(private val context: Context) {
                 .apply {
                     if (userMessage.isNotBlank()) put("userMessage", userMessage)
                     if (recentContext.isNotBlank()) put("recentContext", recentContext)
+                    media.audioWavBytes?.takeIf { it.isNotEmpty() }?.let { wav ->
+                        put("audioWavBase64", Base64.encodeToString(wav, Base64.NO_WRAP))
+                    }
+                    media.photoJpegBytes?.takeIf { it.isNotEmpty() }?.let { jpg ->
+                        put("photoJpegBase64", Base64.encodeToString(jpg, Base64.NO_WRAP))
+                    }
+                    media.videoMp4Bytes?.takeIf { it.isNotEmpty() }?.let { mp4 ->
+                        put("videoMp4Base64", Base64.encodeToString(mp4, Base64.NO_WRAP))
+                    }
+                    if (media.videoFramesJpeg.isNotEmpty()) {
+                        val arr = JSONArray()
+                        media.videoFramesJpeg.takeLast(12).forEach { frame ->
+                            if (frame.isNotEmpty()) {
+                                arr.put(Base64.encodeToString(frame, Base64.NO_WRAP))
+                            }
+                        }
+                        if (arr.length() > 0) {
+                            put("videoFramesBase64", arr)
+                            put("videoFps", media.videoFps.toDouble())
+                        }
+                    }
                 }
 
             var lastErr: Throwable? = null

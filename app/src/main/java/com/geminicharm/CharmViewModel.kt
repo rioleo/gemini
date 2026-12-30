@@ -11,10 +11,13 @@ import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.LifecycleOwner
+import java.lang.ref.WeakReference
 import java.util.Locale
 import androidx.lifecycle.viewModelScope
 import com.geminicharm.agent.AntigravityBridgeClient
 import com.geminicharm.agent.BridgeHealth
+import com.geminicharm.agent.DelegatedMediaBundle
 import com.geminicharm.agent.LunaOrchestrator
 import com.geminicharm.agent.UpdateInstallLaunchResult
 import com.geminicharm.audio.CharmAudioEngine
@@ -50,6 +53,7 @@ import com.geminicharm.tools.CharmToolExecutor
 import com.geminicharm.tools.LunaActionEngine
 import com.geminicharm.ui.avatar.SemanticStarFieldAnalyzer
 import com.geminicharm.ui.avatar.StarFieldContext
+import com.geminicharm.ui.vision.LunaCameraCapture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -138,6 +142,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private val transcriptLock = Any()
     private val inputTranscriptBuf = StringBuilder()
     private val outputTranscriptBuf = StringBuilder()
+    private val cameraFrameLock = Any()
+    private val recentCameraFrames = ArrayDeque<Pair<Long, ByteArray>>()
+    private var lifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
     @Volatile
     private var lastVerbatimUserMessage: String = ""
     @Volatile
@@ -224,7 +231,17 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         onCreateMiniApp = { prompt -> generateAndLaunchMiniApp(prompt) },
         onUpgradeMiniApp = { title, improvement -> upgradeMiniAppByTitle(title, improvement) },
         onDelegateGoal = { goal -> delegateAutonomousGoal(goal) },
-        onDelegateToAntigravity = { goal, selfMod -> startAntigravityDelegation(goal, selfMod) },
+        onDelegateToAntigravity = { goal, selfMod, includeAudio, ambientAudioSec, includePhoto, includeVideo, videoSeconds ->
+            startAntigravityDelegation(
+                goal = goal,
+                selfModify = selfMod,
+                includeAudio = includeAudio,
+                ambientAudioSeconds = ambientAudioSec,
+                includePhoto = includePhoto,
+                includeVideo = includeVideo,
+                videoSeconds = videoSeconds
+            )
+        },
         onInstallSelfUpdate = { triggerSelfUpdateFromAgent() },
         onAddSelfRule = { rule -> addSelfRule(rule) },
         onInspectSelfState = { inspectSelfStateJson() },
@@ -573,11 +590,33 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(useFrontCamera = !it.useFrontCamera) }
     }
 
+    fun attachLifecycleOwner(owner: LifecycleOwner) {
+        lifecycleOwnerRef = WeakReference(owner)
+    }
+
     fun onCameraFrameCaptured(jpegBytes: ByteArray) {
+        val now = System.currentTimeMillis()
+        synchronized(cameraFrameLock) {
+            recentCameraFrames.addLast(now to jpegBytes.copyOf())
+            while (recentCameraFrames.size > 10 ||
+                (recentCameraFrames.isNotEmpty() && now - recentCameraFrames.first().first > 15_000L)
+            ) {
+                recentCameraFrames.removeFirst()
+            }
+        }
         if (_uiState.value.liveState == LiveConnectionState.CONNECTED &&
             _uiState.value.cameraVisionEnabled
         ) {
             liveClient.sendVideoFrame(jpegBytes)
+        }
+    }
+
+    private fun snapshotRecentCameraFrames(withinMs: Long = 15_000L): List<ByteArray> {
+        val cutoff = System.currentTimeMillis() - withinMs
+        return synchronized(cameraFrameLock) {
+            recentCameraFrames
+                .filter { it.first >= cutoff }
+                .map { it.second }
         }
     }
 
@@ -1386,7 +1425,15 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun startAntigravityDelegation(goal: String, selfModify: Boolean): org.json.JSONObject {
+    private fun startAntigravityDelegation(
+        goal: String,
+        selfModify: Boolean,
+        includeAudio: Boolean = true,
+        ambientAudioSeconds: Int = 0,
+        includePhoto: Boolean = false,
+        includeVideo: Boolean = false,
+        videoSeconds: Int = 5
+    ): org.json.JSONObject {
         val cfg = _uiState.value.config
         if (cfg.antigravityBridgeUrl.isBlank() || cfg.antigravityBridgeToken.isBlank()) {
             return org.json.JSONObject()
@@ -1394,21 +1441,105 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 .put("message", "Antigravity Bridge is not configured yet. Add the Bridge URL and Token in Settings.")
         }
 
-        // Capture full verbatim user message & recent context BEFORE launching background coroutine (never truncated)
+        // Capture full verbatim user message, recent context, rolling audio WAV, and any fresh live camera frames
+        // synchronously BEFORE launching background coroutine so subsequent turns can't overwrite them.
         val verbatimUser = captureVerbatimUserMessage()
         val recentCtx = buildRecentConversationContext()
+        val initialPttAudioWav = if (includeAudio && audioEngine.hasRecentAudio()) {
+            audioEngine.snapshotRecentAudioWav()
+        } else null
+        val freshCameraFrames = snapshotRecentCameraFrames(withinMs = 15_000L)
+        val isVisionOpen = _uiState.value.cameraVisionEnabled
+        val useFront = _uiState.value.useFrontCamera
+        val clampedAmbientSec = ambientAudioSeconds.coerceIn(0, 12)
+        val clampedVideoSec = videoSeconds.coerceIn(2, 10)
         ensureFallbackTts()
 
         viewModelScope.launch {
-            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Sending to Antigravity...") }
-            showBanner(if (selfModify) "Antigravity self-upgrade started" else "Sent to Antigravity")
+            var audioWavBytes: ByteArray? = initialPttAudioWav
+            var photoBytes: ByteArray? = freshCameraFrames.lastOrNull()
+            var videoMp4Bytes: ByteArray? = null
+            var videoFrames: List<ByteArray> = emptyList()
+            val owner = lifecycleOwnerRef?.get()
+            val app = getApplication<Application>()
+
+            if (includeAudio && clampedAmbientSec > 0 && !includeVideo &&
+                LunaCameraCapture.hasAudioPermission(app)
+            ) {
+                // Pause Luna's own speaker briefly so the room song/sound is recorded cleanly
+                audioEngine.interruptPlayback()
+                _uiState.update {
+                    it.copy(
+                        isBridgeBusy = true,
+                        mood = AvatarMood.LISTENING,
+                        bridgeStatus = "Listening to ambient audio (${clampedAmbientSec}s)..."
+                    )
+                }
+                showBanner("Listening (${clampedAmbientSec}s) for Antigravity...")
+                val ambientWav = audioEngine.recordAmbientAudioWav(clampedAmbientSec * 1000L)
+                if (ambientWav != null) {
+                    audioWavBytes = ambientWav
+                }
+            }
+
+            if (includeVideo) {
+                if (isVisionOpen && freshCameraFrames.size >= 3) {
+                    // CameraVisionOverlay already owns the camera; send rolling chronological 1-FPS frames + audio
+                    videoFrames = freshCameraFrames
+                } else if (!isVisionOpen && owner != null && LunaCameraCapture.hasCameraPermission(app)) {
+                    _uiState.update {
+                        it.copy(
+                            isBridgeBusy = true,
+                            bridgeStatus = "Recording ${clampedVideoSec}s video clip for Antigravity..."
+                        )
+                    }
+                    showBanner("Recording ${clampedVideoSec}s clip for Antigravity...")
+                    videoMp4Bytes = LunaCameraCapture.recordShortVideoMp4(
+                        context = app,
+                        lifecycleOwner = owner,
+                        durationMs = clampedVideoSec * 1000L,
+                        useFrontCamera = useFront
+                    )
+                    if (videoMp4Bytes == null && freshCameraFrames.isNotEmpty()) {
+                        videoFrames = freshCameraFrames
+                    }
+                } else if (freshCameraFrames.isNotEmpty()) {
+                    videoFrames = freshCameraFrames
+                }
+            } else if (includePhoto && photoBytes == null && !isVisionOpen &&
+                owner != null && LunaCameraCapture.hasCameraPermission(app)
+            ) {
+                _uiState.update {
+                    it.copy(isBridgeBusy = true, bridgeStatus = "Snapping photo for Antigravity...")
+                }
+                showBanner("Snapping photo for Antigravity...")
+                photoBytes = LunaCameraCapture.captureSinglePhotoJpeg(
+                    context = app,
+                    lifecycleOwner = owner,
+                    useFrontCamera = useFront
+                )
+            }
+
+            val mediaBundle = DelegatedMediaBundle(
+                audioWavBytes = audioWavBytes,
+                photoJpegBytes = photoBytes,
+                videoMp4Bytes = videoMp4Bytes,
+                videoFramesJpeg = videoFrames,
+                videoFps = 1f
+            )
+            val attachedLabels = mediaBundle.summaryLabels()
+            val mediaSuffix = if (attachedLabels.isNotEmpty()) " (${attachedLabels.joinToString(" + ")})" else ""
+
+            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Sending to Antigravity$mediaSuffix...") }
+            showBanner(if (selfModify) "Antigravity self-upgrade started$mediaSuffix" else "Sent to Antigravity$mediaSuffix")
             val started = antigravityBridge.delegateTask(
                 baseUrl = cfg.antigravityBridgeUrl,
                 token = cfg.antigravityBridgeToken,
                 goal = goal,
                 selfModify = selfModify,
                 userMessage = verbatimUser,
-                recentContext = recentCtx
+                recentContext = recentCtx,
+                media = mediaBundle
             )
             started.onFailure { err ->
                 val msg = err.message ?: "Could not reach Antigravity Bridge"
@@ -1463,6 +1594,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             .put("self_modify", selfModify)
             .put("goal", goal)
             .put("verbatim_user_message", verbatimUser)
+            .put("attaching_audio", initialPttAudioWav != null || clampedAmbientSec > 0)
+            .put("ambient_audio_seconds", clampedAmbientSec)
+            .put("attaching_photo", includePhoto || freshCameraFrames.isNotEmpty())
+            .put("attaching_video", includeVideo)
     }
 
     fun applyBridgeFromDebugIntent(url: String?, token: String?) {

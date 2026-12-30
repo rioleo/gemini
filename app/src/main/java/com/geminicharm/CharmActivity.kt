@@ -153,6 +153,7 @@ class CharmActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel.attachLifecycleOwner(this)
         // Route hardware Volume Up/Down keys directly to standard Media volume (0..15 + true mute)
         volumeControlStream = AudioManager.STREAM_MUSIC
         if (savedInstanceState == null) {

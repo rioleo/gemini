@@ -38,7 +38,15 @@ class CharmToolExecutor(
     private val onCreateMiniApp: (String) -> Unit,
     private val onUpgradeMiniApp: (String, String) -> Boolean,
     private val onDelegateGoal: (String) -> String,
-    private val onDelegateToAntigravity: (goal: String, selfModify: Boolean) -> JSONObject,
+    private val onDelegateToAntigravity: (
+        goal: String,
+        selfModify: Boolean,
+        includeAudio: Boolean,
+        ambientAudioSeconds: Int,
+        includePhoto: Boolean,
+        includeVideo: Boolean,
+        videoSeconds: Int
+    ) -> JSONObject,
     private val onInstallSelfUpdate: () -> JSONObject,
     private val onAddSelfRule: (String) -> Boolean,
     private val onInspectSelfState: () -> JSONObject,
@@ -406,7 +414,7 @@ class CharmToolExecutor(
                 put("name", "delegate_to_antigravity")
                 put(
                     "description",
-                    "Delegate any heavy task, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message with every detail."
+                    "Delegate any heavy task, song/audio identification, photo/video analysis, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message. Supports attaching raw microphone WAV audio (on by default so songs/ambient audio reach Antigravity), a camera photo (include_photo=true), and a short MP4 video clip / rolling camera frames (include_video=true)."
                 )
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
@@ -418,6 +426,26 @@ class CharmToolExecutor(
                         put("self_modify", JSONObject().apply {
                             put("type", "BOOLEAN")
                             put("description", "True when asking Antigravity to edit, fix, redesign, or rebuild the Gemini Luna Android app itself.")
+                        })
+                        put("include_audio", JSONObject().apply {
+                            put("type", "BOOLEAN")
+                            put("description", "Attach the raw WAV microphone recording from the user's turn (default true — essential for song identification like 'what is this song?', music, accents, or ambient sounds).")
+                        })
+                        put("ambient_audio_seconds", JSONObject().apply {
+                            put("type", "INTEGER")
+                            put("description", "Optional extra seconds (0-12, default 0) to record clean uninterrupted ambient room audio AFTER the user stops speaking — set to 6 when the user asks 'what is this song?' or 'what is that sound?' so Antigravity hears clean music without voice talking over it.")
+                        })
+                        put("include_photo", JSONObject().apply {
+                            put("type", "BOOLEAN")
+                            put("description", "Attach a photo from Luna's camera (uses live camera frame if open, or snaps a fresh photo on demand). Set true whenever the user points the camera or says 'look at this / take a photo / what is this'.")
+                        })
+                        put("include_video", JSONObject().apply {
+                            put("type", "BOOLEAN")
+                            put("description", "Attach short video context (uses rolling camera frames if camera is open, or records a short MP4 video clip with audio on demand). Set true whenever motion, a scene, or a short clip helps Antigravity.")
+                        })
+                        put("video_seconds", JSONObject().apply {
+                            put("type", "INTEGER")
+                            put("description", "Duration in seconds (2-10, default 5) if recording an on-demand short video clip.")
                         })
                     })
                     put("required", JSONArray(listOf("goal")))
@@ -1072,6 +1100,11 @@ class CharmToolExecutor(
             "delegate_to_antigravity" -> {
                 val goal = args.optString("goal").trim()
                 val selfMod = args.optBoolean("self_modify", false)
+                val includeAudio = args.optBoolean("include_audio", true)
+                val ambientAudioSec = args.optInt("ambient_audio_seconds", 0).coerceIn(0, 12)
+                val includePhoto = args.optBoolean("include_photo", false)
+                val includeVideo = args.optBoolean("include_video", false)
+                val videoSeconds = args.optInt("video_seconds", 5).coerceIn(2, 10)
                 val check = LunaSafetyGuard.checkPromptSafety(goal)
                 if (goal.isBlank() || !check.safe) {
                     ToolExecutionResult(
@@ -1079,8 +1112,22 @@ class CharmToolExecutor(
                     )
                 } else {
                     ToolExecutionResult(
-                        onDelegateToAntigravity(goal, selfMod),
-                        badgeSummary = if (selfMod) "Antigravity self-upgrade started" else "Delegated to Antigravity"
+                        onDelegateToAntigravity(
+                            goal,
+                            selfMod,
+                            includeAudio,
+                            ambientAudioSec,
+                            includePhoto,
+                            includeVideo,
+                            videoSeconds
+                        ),
+                        badgeSummary = when {
+                            selfMod -> "Antigravity self-upgrade started"
+                            includeVideo -> "Sending video + task to Antigravity"
+                            includePhoto -> "Sending photo + task to Antigravity"
+                            ambientAudioSec > 0 -> "Listening ${ambientAudioSec}s for Antigravity"
+                            else -> "Delegated to Antigravity"
+                        }
                     )
                 }
             }
