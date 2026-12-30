@@ -404,13 +404,16 @@ class CharmToolExecutor(
         declarations.put(
             JSONObject().apply {
                 put("name", "delegate_to_antigravity")
-                put("description", "Delegate any heavy task, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. Antigravity has full terminal, codebase, MCP plugins, and APK build tools.")
+                put(
+                    "description",
+                    "Delegate any heavy task, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message with every detail."
+                )
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
                     put("properties", JSONObject().apply {
                         put("goal", JSONObject().apply {
                             put("type", "STRING")
-                            put("description", "Clear description of the task, bug fix, or new capability for remote Antigravity.")
+                            put("description", "The COMPLETE, UNTRUNCATED user request and every detail/constraint they asked for.")
                         })
                         put("self_modify", JSONObject().apply {
                             put("type", "BOOLEAN")

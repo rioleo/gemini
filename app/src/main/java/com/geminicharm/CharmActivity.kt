@@ -191,9 +191,10 @@ class CharmActivity : AppCompatActivity() {
                 }
             }
 
-            // Only keep OLED awake when actively engaged (live audio, vision, mini-app, or arcade)
+            // Keep OLED awake when actively engaged (live audio, vision, mini-app, arcade, or active Antigravity relay)
             val keepAwake = state.liveState == LiveConnectionState.CONNECTED ||
                 state.liveState == LiveConnectionState.CONNECTING ||
+                state.isBridgeBusy ||
                 state.cameraVisionEnabled ||
                 state.activeMiniApp != null ||
                 overlay == ActiveOverlay.MINIGAMES

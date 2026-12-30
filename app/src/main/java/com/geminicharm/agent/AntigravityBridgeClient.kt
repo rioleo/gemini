@@ -111,7 +111,9 @@ class AntigravityBridgeClient(private val context: Context) {
         baseUrl: String,
         token: String,
         goal: String,
-        selfModify: Boolean
+        selfModify: Boolean,
+        userMessage: String = "",
+        recentContext: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(token.isNotBlank()) { "Configure Antigravity Bridge Token in Settings first." }
@@ -119,6 +121,10 @@ class AntigravityBridgeClient(private val context: Context) {
             val body = JSONObject()
                 .put("goal", goal)
                 .put("selfModify", selfModify)
+                .apply {
+                    if (userMessage.isNotBlank()) put("userMessage", userMessage)
+                    if (recentContext.isNotBlank()) put("recentContext", recentContext)
+                }
 
             var lastErr: Throwable? = null
             for (base in candidateBaseUrls(baseUrl)) {
@@ -183,18 +189,30 @@ class AntigravityBridgeClient(private val context: Context) {
         baseUrl: String,
         token: String,
         taskId: String,
-        maxWaitSeconds: Int = 240,
+        maxWaitSeconds: Int = 900,
         onTick: (String) -> Unit
     ): Result<RemoteTaskResult> = withContext(Dispatchers.IO) {
         runCatching {
             val deadline = System.currentTimeMillis() + maxWaitSeconds * 1000L
             // Initial brief pause so Antigravity transitions into RUN_STATE_RUNNING
             delay(2500L)
+            var consecutiveErrors = 0
             while (System.currentTimeMillis() < deadline) {
-                val st = getTaskStatus(baseUrl, token, taskId).getOrThrow()
-                if (st.done) return@runCatching st
-                onTick("Antigravity working (${st.runState.removePrefix("RUN_STATE_").lowercase()})...")
-                delay(3000L)
+                val res = getTaskStatus(baseUrl, token, taskId)
+                if (res.isSuccess) {
+                    consecutiveErrors = 0
+                    val st = res.getOrThrow()
+                    if (st.done) return@runCatching st
+                    onTick("Antigravity working (${st.runState.removePrefix("RUN_STATE_").lowercase()})...")
+                    delay(3000L)
+                } else {
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 30) {
+                        throw (res.exceptionOrNull() ?: IllegalStateException("Lost connection to Antigravity Bridge"))
+                    }
+                    onTick("Reconnecting to Antigravity ($consecutiveErrors)...")
+                    delay(4000L)
+                }
             }
             error("Antigravity task still running remotely (id=$taskId). Check your desktop Antigravity app.")
         }

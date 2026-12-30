@@ -2,12 +2,16 @@ package com.geminicharm
 
 import android.app.Activity
 import android.app.Application
+import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
+import java.util.Locale
 import androidx.lifecycle.viewModelScope
 import com.geminicharm.agent.AntigravityBridgeClient
 import com.geminicharm.agent.LunaOrchestrator
@@ -126,6 +130,15 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private val transcriptLock = Any()
     private val inputTranscriptBuf = StringBuilder()
     private val outputTranscriptBuf = StringBuilder()
+    @Volatile
+    private var lastVerbatimUserMessage: String = ""
+    @Volatile
+    private var pendingRelayAnnouncement: String? = null
+    @Volatile
+    private var lastAudioOutputTimestampMs: Long = 0L
+    private var fallbackTts: TextToSpeech? = null
+    @Volatile
+    private var fallbackTtsReady: Boolean = false
     private var moodResetJob: Job? = null
     private var bannerResetJob: Job? = null
 
@@ -263,6 +276,12 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             override fun onSetupComplete() {
                 hapticTick(strong = true)
                 audioEngine.startPlayback()
+                // Flush any Antigravity result that arrived while the Live session was reconnecting
+                val queuedRelay = pendingRelayAnnouncement
+                if (!queuedRelay.isNullOrBlank()) {
+                    pendingRelayAnnouncement = null
+                    liveClient.sendTextTurn(queuedRelay)
+                }
                 // Strict PTT: only open microphone if the user is actively holding the PTT button
                 if (_uiState.value.isPttHeld) {
                     beginPttCapture()
@@ -270,6 +289,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             override fun onAudioOutput(pcm24kBytes: ByteArray) {
+                lastAudioOutputTimestampMs = System.currentTimeMillis()
                 audioEngine.enqueueAudioOutput(pcm24kBytes)
             }
 
@@ -283,6 +303,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 val snap = synchronized(transcriptLock) {
                     inputTranscriptBuf.append(text)
                     inputTranscriptBuf.toString().trim()
+                }
+                if (snap.isNotBlank()) {
+                    lastVerbatimUserMessage = snap
                 }
                 updateVisualState { it.copy(liveCaption = snap, speakerTranscript = snap) }
             }
@@ -397,6 +420,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
         hapticTick(strong = true)
         audioEngine.interruptPlayback()
+        runCatching { fallbackTts?.stop() }
         updateVisualState {
             it.copy(
                 isPttHeld = true,
@@ -954,6 +978,132 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         return org.json.JSONObject().put("status", "downloading_update")
     }
 
+    private fun ensureFallbackTts() {
+        if (fallbackTts != null) return
+        val ctx = getApplication<Application>()
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(ctx) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                engine?.language = Locale.US
+                engine?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                fallbackTtsReady = true
+            }
+        }
+        fallbackTts = engine
+    }
+
+    private fun speakFallbackTts(rawText: String) {
+        val clean = rawText
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
+            .replace(Regex("[*_`#>]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) return
+        ensureFallbackTts()
+        viewModelScope.launch {
+            var waited = 0
+            while (!fallbackTtsReady && waited < 30) {
+                delay(100L)
+                waited++
+            }
+            if (fallbackTtsReady) {
+                updateVisualState { it.copy(mood = AvatarMood.SPEAKING) }
+                runCatching {
+                    fallbackTts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "luna_antigravity_relay")
+                }
+            }
+        }
+    }
+
+    private fun captureVerbatimUserMessage(): String {
+        val liveInput = synchronized(transcriptLock) { inputTranscriptBuf.toString().trim() }
+        if (liveInput.isNotBlank()) return liveInput
+        if (lastVerbatimUserMessage.isNotBlank()) return lastVerbatimUserMessage
+        val uiSpeaker = _uiState.value.speakerTranscript.trim()
+        if (uiSpeaker.isNotBlank()) return uiSpeaker
+        return _uiState.value.messages.lastOrNull { it.isUser }?.text?.trim().orEmpty()
+    }
+
+    private fun buildRecentConversationContext(): String {
+        return _uiState.value.messages
+            .takeLast(6)
+            .joinToString("\n") { m ->
+                val who = if (m.isUser) "User" else _uiState.value.persona.name
+                "$who: ${m.text}"
+            }
+    }
+
+    private fun deliverAntigravityResponseToLuna(
+        goal: String,
+        selfModify: Boolean,
+        replyText: String,
+        apkUpdated: Boolean
+    ) {
+        val summary = replyText.ifBlank { "Remote Antigravity finished the task." }
+        hapticTick(strong = true)
+        appendMessage(
+            ChatMessage(
+                isUser = false,
+                text = summary,
+                toolBadge = if (selfModify) "Antigravity Self-Upgrade" else "Antigravity Host"
+            )
+        )
+        // Always surface Antigravity's full response on Luna's live transcript HUD immediately
+        updateVisualState(bumpTurn = true) {
+            it.copy(
+                liveCaption = summary,
+                lunaTranscript = summary,
+                mood = AvatarMood.SPEAKING,
+                statusBanner = "Antigravity replied"
+            )
+        }
+
+        val relayPrompt = buildString {
+            append("[REMOTE ANTIGRAVITY RESULT — SPEAK THIS TO THE USER NOW]\n")
+            append("Antigravity finished the delegated request ('$goal') and returned:\n")
+            append(summary)
+            if (apkUpdated) {
+                append("\nAlso let the user know a new self-update APK is ready to install.")
+            }
+            append("\nRelay Antigravity's answer directly to the user out loud right now.")
+        }
+
+        val beforeRelayAudioMs = lastAudioOutputTimestampMs
+        when (_uiState.value.liveState) {
+            LiveConnectionState.CONNECTED -> {
+                audioEngine.startPlayback()
+                liveClient.sendTextTurn(relayPrompt)
+            }
+            LiveConnectionState.CONNECTING -> {
+                pendingRelayAnnouncement = relayPrompt
+            }
+            LiveConnectionState.DISCONNECTED, LiveConnectionState.ERROR -> {
+                pendingRelayAnnouncement = relayPrompt
+                if (_uiState.value.config.apiKey.isNotBlank() && !_uiState.value.isLockedByBiometric) {
+                    startLiveSession()
+                }
+            }
+        }
+
+        // Guaranteed speech failsafe: if Gemini Live doesn't emit voice audio within 6.5s
+        // (e.g., manual-VAD session idle, reconnect failure, or API error), speak via native TTS.
+        viewModelScope.launch {
+            delay(6500L)
+            val liveSpoke = lastAudioOutputTimestampMs > beforeRelayAudioMs || _uiState.value.isModelSpeaking
+            if (!liveSpoke) {
+                Log.d("CharmViewModel", "Gemini Live did not voice Antigravity reply within 6.5s; using on-device TTS fallback")
+                pendingRelayAnnouncement = null
+                speakFallbackTts(summary)
+            }
+        }
+    }
+
     private fun startAntigravityDelegation(goal: String, selfModify: Boolean): org.json.JSONObject {
         val cfg = _uiState.value.config
         if (cfg.antigravityBridgeUrl.isBlank() || cfg.antigravityBridgeToken.isBlank()) {
@@ -962,6 +1112,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 .put("message", "Antigravity Bridge is not configured yet. Add the Bridge URL and Token in Settings.")
         }
 
+        // Capture full verbatim user message & recent context BEFORE launching background coroutine (never truncated)
+        val verbatimUser = captureVerbatimUserMessage()
+        val recentCtx = buildRecentConversationContext()
+        ensureFallbackTts()
+
         viewModelScope.launch {
             _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Sending to Antigravity...") }
             showBanner(if (selfModify) "Antigravity self-upgrade started" else "Sent to Antigravity")
@@ -969,12 +1124,19 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 baseUrl = cfg.antigravityBridgeUrl,
                 token = cfg.antigravityBridgeToken,
                 goal = goal,
-                selfModify = selfModify
+                selfModify = selfModify,
+                userMessage = verbatimUser,
+                recentContext = recentCtx
             )
             started.onFailure { err ->
                 val msg = err.message ?: "Could not reach Antigravity Bridge"
                 _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
-                showBanner(msg.take(65))
+                deliverAntigravityResponseToLuna(
+                    goal = goal,
+                    selfModify = selfModify,
+                    replyText = "Could not reach Antigravity: $msg",
+                    apkUpdated = false
+                )
             }.onSuccess { taskId ->
                 _uiState.update { it.copy(bridgeStatus = "Antigravity running ($taskId)...") }
                 val polled = antigravityBridge.pollUntilComplete(
@@ -990,29 +1152,24 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                             bridgeStatus = "Completed${if (res.apkUpdated) " (New APK ready!)" else ""}"
                         )
                     }
-                    hapticTick(strong = true)
-                    val summary = res.reply.ifBlank { "Remote Antigravity finished the task." }
-                    appendMessage(
-                        ChatMessage(
-                            isUser = false,
-                            text = summary,
-                            toolBadge = if (selfModify) "Antigravity Self-Upgrade" else "Antigravity Host"
-                        )
+                    deliverAntigravityResponseToLuna(
+                        goal = goal,
+                        selfModify = selfModify,
+                        replyText = res.reply,
+                        apkUpdated = res.apkUpdated
                     )
-                    showBanner(summary.take(65))
-                    if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
-                        liveClient.sendTextTurn(
-                            "[REMOTE ANTIGRAVITY RESULT] Goal '$goal' completed: $summary" +
-                                if (res.apkUpdated) " A new self-update APK is ready to install." else ""
-                        )
-                    }
                     if (selfModify && res.apkUpdated) {
                         installLatestSelfUpdate()
                     }
                 }.onFailure { err ->
                     val msg = err.message ?: "Remote task timed out"
                     _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
-                    showBanner(msg.take(65))
+                    deliverAntigravityResponseToLuna(
+                        goal = goal,
+                        selfModify = selfModify,
+                        replyText = msg,
+                        apkUpdated = false
+                    )
                 }
             }
         }
@@ -1021,6 +1178,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             .put("status", "delegated_to_antigravity")
             .put("self_modify", selfModify)
             .put("goal", goal)
+            .put("verbatim_user_message", verbatimUser)
     }
 
     fun applyBridgeFromDebugIntent(url: String?, token: String?) {
@@ -1443,5 +1601,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         liveClient.disconnect()
         audioEngine.release()
         motionEngine.stop()
+        runCatching {
+            fallbackTts?.stop()
+            fallbackTts?.shutdown()
+        }
+        fallbackTts = null
     }
 }

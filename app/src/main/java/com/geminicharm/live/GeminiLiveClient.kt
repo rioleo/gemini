@@ -333,7 +333,7 @@ class GeminiLiveClient(
               2. If findings are empty/incomplete OR deeper Workspace/desktop/browser context could exist, proactively call `delegate_to_antigravity(goal, self_modify=false)` to check via the owner's remote Antigravity host before concluding nothing is happening!
               3. When reporting results, be transparent about which sources you checked.
             - NEVER refuse a safe user command by claiming "I can't" or "I don't have access to that." Always figure out how to accomplish the task using your general-purpose primitives!
-            - REMOTE ANTIGRAVITY SUPERPOWER: For heavy coding, browser automation, deep Workspace/MCP research, OR whenever the user asks you to fix/redesign/upgrade yourself, call `delegate_to_antigravity(goal, self_modify=true/false)` and `install_luna_self_update`.
+            - REMOTE ANTIGRAVITY SUPERPOWER: For heavy coding, browser automation, deep Workspace/MCP research, OR whenever the user asks you to fix/redesign/upgrade yourself, call `delegate_to_antigravity(goal, self_modify=true/false)` and `install_luna_self_update`. CRITICAL: NEVER shorten, paraphrase, or truncate the user's message when delegating—pass their complete verbatim request. When you later receive a `[REMOTE ANTIGRAVITY RESULT]` message, relay Antigravity's findings directly to the user right away.
             - Speak concisely (1-3 crisp sentences unless detail is requested). Never read out markdown symbols.
 
             Your self-authored operating rules:
