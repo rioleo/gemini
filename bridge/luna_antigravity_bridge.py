@@ -15,6 +15,7 @@ Security model:
 """
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -212,6 +213,34 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     default_model: str = "flash"
     apk_mtime_by_task: dict = {}
     created_at_by_task: dict = {}
+    _apk_hash_cache: dict = {}
+
+    @classmethod
+    def _get_apk_metadata(cls) -> tuple:
+        """Returns (available, updated_ms, size_bytes, sha256_hex) with mtime+size caching."""
+        if not APK_PATH.exists():
+            return (False, 0, 0, "")
+        try:
+            st = APK_PATH.stat()
+        except OSError:
+            return (False, 0, 0, "")
+        cache_key = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+        sha256_hex = cls._apk_hash_cache.get(cache_key)
+        if sha256_hex is None:
+            h = hashlib.sha256()
+            try:
+                with APK_PATH.open("rb") as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                sha256_hex = h.hexdigest()
+                cls._apk_hash_cache.clear()
+                cls._apk_hash_cache[cache_key] = sha256_hex
+            except OSError:
+                sha256_hex = ""
+        return (True, int(st.st_mtime * 1000), st.st_size, sha256_hex)
 
     def log_message(self, fmt, *args):
         sys.stderr.write(f"[LunaBridge] {self.address_string()} - {fmt % args}\n")
@@ -243,13 +272,16 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                 os.environ.get("ANTIGRAVITY_LS_ADDRESS")
                 and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
             )
+            apk_avail, apk_updated_ms, apk_size, apk_sha256 = self._get_apk_metadata()
             self._send_json(
                 200,
                 {
                     "status": "ok",
                     "antigravity_connected": has_ls,
-                    "apk_available": APK_PATH.exists(),
-                    "apk_updated_ms": int(APK_PATH.stat().st_mtime * 1000) if APK_PATH.exists() else 0,
+                    "apk_available": apk_avail,
+                    "apk_updated_ms": apk_updated_ms,
+                    "apk_size": apk_size,
+                    "apk_sha256": apk_sha256,
                 },
             )
             return
@@ -296,6 +328,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                     and cur_apk_mtime > initial_apk_mtime
                     and cur_apk_mtime > 0.0
                 )
+                _, apk_updated_ms, _, apk_sha256 = self._get_apk_metadata()
                 self._send_json(
                     200,
                     {
@@ -305,6 +338,8 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                         "summary": summary,
                         "reply": reply or (summary if is_done else ""),
                         "apkUpdated": apk_updated,
+                        "apkUpdatedMs": apk_updated_ms,
+                        "apkSha256": apk_sha256,
                     },
                 )
             except Exception as exc:

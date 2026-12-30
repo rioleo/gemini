@@ -14,7 +14,9 @@ import androidx.lifecycle.AndroidViewModel
 import java.util.Locale
 import androidx.lifecycle.viewModelScope
 import com.geminicharm.agent.AntigravityBridgeClient
+import com.geminicharm.agent.BridgeHealth
 import com.geminicharm.agent.LunaOrchestrator
+import com.geminicharm.agent.UpdateInstallLaunchResult
 import com.geminicharm.audio.CharmAudioEngine
 import com.geminicharm.context.GoogleOAuthManager
 import com.geminicharm.context.GoogleOAuthTokens
@@ -40,6 +42,7 @@ import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.model.LunaSelfRule
 import com.geminicharm.model.MemoryFact
 import com.geminicharm.model.MotionState
+import com.geminicharm.model.PendingApkUpdate
 import com.geminicharm.safety.LunaSafetyGuard
 import com.geminicharm.safety.SafetyLevel
 import com.geminicharm.sensors.CharmMotionEngine
@@ -47,6 +50,7 @@ import com.geminicharm.tools.CharmToolExecutor
 import com.geminicharm.tools.LunaActionEngine
 import com.geminicharm.ui.avatar.SemanticStarFieldAnalyzer
 import com.geminicharm.ui.avatar.StarFieldContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +58,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class AudioLevelState(
     val inputLevel: Float = 0f,
@@ -92,6 +99,7 @@ data class CharmUiState(
     val appSigningSha1: String = "",
     val bridgeStatus: String? = null,
     val isBridgeBusy: Boolean = false,
+    val pendingApkUpdate: PendingApkUpdate? = null,
     val selfRules: List<LunaSelfRule> = emptyList(),
     val starFieldContext: StarFieldContext = StarFieldContext()
 )
@@ -141,6 +149,12 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private var fallbackTtsReady: Boolean = false
     private var moodResetJob: Job? = null
     private var bannerResetJob: Job? = null
+    private var updatePollJob: Job? = null
+    private val isUpdateCheckRunning = AtomicBoolean(false)
+    @Volatile
+    private var lastUpdateCheckMs: Long = 0L
+    @Volatile
+    private var isForegrounded: Boolean = false
 
     private val audioEngine = CharmAudioEngine(
         context = application,
@@ -329,6 +343,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         mood = if (it.isPttHeld) AvatarMood.LISTENING else AvatarMood.CALM
                     )
                 }
+                maybeLaunchDeferredApkInstaller()
             }
 
             override fun onToolActivity(badge: String) {
@@ -387,11 +402,23 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
+        isForegrounded = true
         motionEngine.start()
+        val pending = _uiState.value.pendingApkUpdate
+        if (pending != null && pending.needsInstallPermission && antigravityBridge.canRequestPackageInstalls()) {
+            val file = pending.downloadedFilePath?.let(::File)
+            if (file != null && file.exists()) {
+                launchPendingApkInstaller(file, pending.updatedMs, pending.sha256, manualTrigger = true)
+            }
+        }
+        startAutoUpdatePolling()
     }
 
     fun onAppBackgrounded() {
+        isForegrounded = false
         motionEngine.stop()
+        updatePollJob?.cancel()
+        updatePollJob = null
     }
 
     fun onAppStopped() {
@@ -451,6 +478,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 mood = if (it.liveState == LiveConnectionState.CONNECTED) AvatarMood.THINKING else AvatarMood.CALM
             )
         }
+        maybeLaunchDeferredApkInstaller()
     }
 
     private fun beginPttCapture() {
@@ -550,6 +578,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         hapticTick(strong = true)
         _uiState.update { it.copy(isLockedByBiometric = false) }
         setTemporaryMood(AvatarMood.HAPPY, 2500L)
+        maybeLaunchDeferredApkInstaller()
+        viewModelScope.launch { checkForBridgeAppUpdate(manualTest = false) }
     }
 
     fun lockNow() {
@@ -916,6 +946,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeActiveMiniApp() {
         _uiState.update { it.copy(activeMiniApp = null) }
+        maybeLaunchDeferredApkInstaller()
     }
 
     fun deleteMiniApp(id: String) {
@@ -930,39 +961,283 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testAntigravityBridge() {
-        val cfg = _uiState.value.config
         viewModelScope.launch {
-            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Testing bridge...") }
-            val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
-            _uiState.update {
-                it.copy(
-                    isBridgeBusy = false,
-                    bridgeStatus = if (health.ok) {
-                        "${health.message}${if (health.apkAvailable) " • OTA APK ready" else ""}"
-                    } else {
-                        "Bridge error: ${health.message}"
-                    }
-                )
-            }
-            if (health.ok) hapticTick(strong = true)
+            checkForBridgeAppUpdate(manualTest = true)
         }
+    }
+
+    fun installPendingOrLatestUpdate() {
+        val pending = _uiState.value.pendingApkUpdate
+        val cachedFile = pending?.downloadedFilePath?.let(::File)
+        if (pending != null && cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
+            launchPendingApkInstaller(
+                apkFile = cachedFile,
+                updatedMs = pending.updatedMs,
+                sha256 = pending.sha256,
+                manualTrigger = true
+            )
+            return
+        }
+        installLatestSelfUpdate()
     }
 
     fun installLatestSelfUpdate() {
         val cfg = _uiState.value.config
         viewModelScope.launch {
-            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Downloading Luna update APK...") }
-            val res = antigravityBridge.downloadAndTriggerSelfUpdate(
-                cfg.antigravityBridgeUrl,
-                cfg.antigravityBridgeToken
+            if (!isUpdateCheckRunning.compareAndSet(false, true)) return@launch
+            try {
+                _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Downloading Luna update APK...") }
+                val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+                val res = antigravityBridge.downloadLatestApk(
+                    cfg.antigravityBridgeUrl,
+                    cfg.antigravityBridgeToken
+                )
+                res.onSuccess { downloaded ->
+                    _uiState.update { it.copy(isBridgeBusy = false) }
+                    launchPendingApkInstaller(
+                        apkFile = downloaded.file,
+                        updatedMs = health.apkUpdatedMs,
+                        sha256 = downloaded.sha256,
+                        manualTrigger = true
+                    )
+                }.onFailure { err ->
+                    val msg = err.message ?: "Update failed"
+                    _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                    showBanner(msg.take(65))
+                }
+            } finally {
+                isUpdateCheckRunning.set(false)
+            }
+        }
+    }
+
+    private fun startAutoUpdatePolling() {
+        updatePollJob?.cancel()
+        updatePollJob = viewModelScope.launch {
+            while (isForegrounded) {
+                val now = System.currentTimeMillis()
+                if (now - lastUpdateCheckMs >= 10_000L) {
+                    checkForBridgeAppUpdate(manualTest = false)
+                }
+                delay(45_000L)
+            }
+        }
+    }
+
+    private suspend fun checkForBridgeAppUpdate(manualTest: Boolean) {
+        val state = _uiState.value
+        val cfg = state.config
+        if (!manualTest) {
+            if (state.isLockedByBiometric || cfg.antigravityBridgeToken.isBlank()) return
+        }
+        if (!isUpdateCheckRunning.compareAndSet(false, true)) return
+        try {
+            lastUpdateCheckMs = System.currentTimeMillis()
+            if (manualTest) {
+                _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Testing bridge...") }
+            }
+            val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+            if (!health.ok) {
+                if (manualTest) {
+                    _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = "Bridge error: ${health.message}") }
+                }
+                return
+            }
+
+            if (manualTest) hapticTick(strong = true)
+
+            val installedLastUpdateMs = withContext(Dispatchers.IO) {
+                antigravityBridge.getInstalledAppLastUpdateTimeMs()
+            }
+            val installedSha256 = withContext(Dispatchers.IO) {
+                antigravityBridge.getInstalledApkSha256()
+            }
+            val isNewer = AntigravityBridgeClient.isNewerApkAvailable(
+                health = health,
+                installedLastUpdateMs = installedLastUpdateMs,
+                installedSha256 = installedSha256
             )
-            res.onSuccess { msg ->
-                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+
+            if (!isNewer) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        isBridgeBusy = if (manualTest) false else cur.isBridgeBusy,
+                        pendingApkUpdate = null,
+                        bridgeStatus = if (manualTest) {
+                            "${health.message}${if (health.apkAvailable) " • App up to date" else ""}"
+                        } else cur.bridgeStatus
+                    )
+                }
+                return
+            }
+
+            val lastPromptedMs = storage.loadLastPromptedApkMs()
+            val lastPromptedSha = storage.loadLastPromptedApkSha256()
+            val alreadyPrompted =
+                (health.apkSha256.isNotBlank() && health.apkSha256.equals(lastPromptedSha, ignoreCase = true)) ||
+                    (health.apkUpdatedMs > 0L && health.apkUpdatedMs <= lastPromptedMs)
+
+            val existingFile = File(getApplication<Application>().cacheDir, "updates/gemini-luna-update.apk")
+            val cachedMatches = withContext(Dispatchers.IO) {
+                existingFile.exists() && existingFile.length() > 0L &&
+                    (health.apkSha256.isBlank() ||
+                        antigravityBridge.computeFileSha256(existingFile).equals(health.apkSha256, ignoreCase = true))
+            }
+
+            if (!manualTest && alreadyPrompted) {
+                // Keep the quiet Update Ready pill available if they dismissed once, without re-popping the system prompt
+                _uiState.update { cur ->
+                    cur.copy(
+                        pendingApkUpdate = cur.pendingApkUpdate ?: PendingApkUpdate(
+                            updatedMs = health.apkUpdatedMs,
+                            sha256 = health.apkSha256,
+                            downloadedFilePath = if (cachedMatches) existingFile.absolutePath else null,
+                            needsInstallPermission = !antigravityBridge.canRequestPackageInstalls(),
+                            awaitIdleToPrompt = false
+                        )
+                    )
+                }
+                return
+            }
+
+            if (cfg.antigravityBridgeToken.isBlank()) {
+                if (manualTest) {
+                    _uiState.update {
+                        it.copy(
+                            isBridgeBusy = false,
+                            bridgeStatus = "${health.message} • New APK ready (add Bridge Token to download)"
+                        )
+                    }
+                }
+                return
+            }
+
+            _uiState.update {
+                it.copy(
+                    isBridgeBusy = if (manualTest) true else it.isBridgeBusy,
+                    bridgeStatus = "New Luna APK detected — downloading..."
+                )
+            }
+            if (!manualTest) showBanner("New Luna update detected — downloading...")
+
+            val downloaded = if (cachedMatches && manualTest) {
+                val sha = withContext(Dispatchers.IO) { antigravityBridge.computeFileSha256(existingFile) }
+                Result.success(
+                    com.geminicharm.agent.DownloadedApk(
+                        file = existingFile,
+                        sizeBytes = existingFile.length(),
+                        sha256 = sha
+                    )
+                )
+            } else {
+                antigravityBridge.downloadLatestApk(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+            }
+
+            downloaded.onFailure { err ->
+                val msg = err.message ?: "Update download failed"
+                _uiState.update {
+                    it.copy(
+                        isBridgeBusy = false,
+                        bridgeStatus = if (manualTest) "${health.message} • $msg" else msg
+                    )
+                }
+                if (!manualTest) showBanner(msg.take(60))
+            }.onSuccess { apk ->
+                if (manualTest) {
+                    _uiState.update { it.copy(isBridgeBusy = false) }
+                }
+                val latest = _uiState.value
+                val shouldDefer = !manualTest && (
+                    latest.isLockedByBiometric ||
+                        latest.isPttHeld ||
+                        latest.isModelSpeaking ||
+                        latest.activeMiniApp != null
+                    )
+                if (shouldDefer) {
+                    _uiState.update {
+                        it.copy(
+                            pendingApkUpdate = PendingApkUpdate(
+                                updatedMs = health.apkUpdatedMs,
+                                sha256 = apk.sha256,
+                                downloadedFilePath = apk.file.absolutePath,
+                                needsInstallPermission = !antigravityBridge.canRequestPackageInstalls(),
+                                awaitIdleToPrompt = true
+                            ),
+                            bridgeStatus = "Luna update downloaded — ready to install"
+                        )
+                    }
+                    showBanner("Update downloaded — tap Update Ready to install")
+                } else {
+                    launchPendingApkInstaller(
+                        apkFile = apk.file,
+                        updatedMs = health.apkUpdatedMs,
+                        sha256 = apk.sha256,
+                        manualTrigger = manualTest
+                    )
+                }
+            }
+        } finally {
+            isUpdateCheckRunning.set(false)
+        }
+    }
+
+    private fun maybeLaunchDeferredApkInstaller() {
+        val state = _uiState.value
+        val pending = state.pendingApkUpdate ?: return
+        if (!pending.awaitIdleToPrompt) return
+        if (state.isLockedByBiometric || state.isPttHeld || state.isModelSpeaking || state.activeMiniApp != null) return
+        if (pending.needsInstallPermission && !antigravityBridge.canRequestPackageInstalls()) return
+        val file = pending.downloadedFilePath?.let(::File) ?: return
+        if (!file.exists() || file.length() <= 0L) return
+        launchPendingApkInstaller(file, pending.updatedMs, pending.sha256, manualTrigger = false)
+    }
+
+    private fun launchPendingApkInstaller(
+        apkFile: File,
+        updatedMs: Long,
+        sha256: String,
+        manualTrigger: Boolean
+    ) {
+        when (val result = antigravityBridge.launchPackageInstaller(apkFile)) {
+            is UpdateInstallLaunchResult.InstallerLaunched -> {
+                storage.saveLastPromptedApk(updatedMs, sha256)
+                val msg = "Update ready (${result.sizeKb} KB) — confirm install on screen."
+                _uiState.update {
+                    it.copy(
+                        pendingApkUpdate = PendingApkUpdate(
+                            updatedMs = updatedMs,
+                            sha256 = sha256,
+                            downloadedFilePath = apkFile.absolutePath,
+                            needsInstallPermission = false,
+                            awaitIdleToPrompt = false
+                        ),
+                        bridgeStatus = msg
+                    )
+                }
                 showBanner(msg)
-            }.onFailure { err ->
-                val msg = err.message ?: "Update failed"
-                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
-                showBanner(msg.take(65))
+            }
+            UpdateInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                val msg = "Allow 'Install unknown apps' for Luna to update."
+                _uiState.update {
+                    it.copy(
+                        pendingApkUpdate = PendingApkUpdate(
+                            updatedMs = updatedMs,
+                            sha256 = sha256,
+                            downloadedFilePath = apkFile.absolutePath,
+                            needsInstallPermission = true,
+                            awaitIdleToPrompt = false
+                        ),
+                        bridgeStatus = msg
+                    )
+                }
+                showBanner(msg)
+                if (manualTrigger || isForegrounded) {
+                    antigravityBridge.openUnknownAppSourcesSettings()
+                }
+            }
+            is UpdateInstallLaunchResult.Failed -> {
+                _uiState.update { it.copy(bridgeStatus = result.message) }
+                showBanner(result.message.take(65))
             }
         }
     }
@@ -1160,6 +1435,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     if (selfModify && res.apkUpdated) {
                         installLatestSelfUpdate()
+                    } else if (res.apkUpdated) {
+                        checkForBridgeAppUpdate(manualTest = false)
                     }
                 }.onFailure { err ->
                     val msg = err.message ?: "Remote task timed out"

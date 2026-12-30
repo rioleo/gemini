@@ -2,6 +2,10 @@ package com.geminicharm.agent
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -12,14 +16,30 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 data class BridgeHealth(
     val ok: Boolean,
     val antigravityConnected: Boolean,
     val apkAvailable: Boolean,
-    val message: String
+    val message: String,
+    val apkUpdatedMs: Long = 0L,
+    val apkSizeBytes: Long = 0L,
+    val apkSha256: String = ""
 )
+
+data class DownloadedApk(
+    val file: File,
+    val sizeBytes: Long,
+    val sha256: String
+)
+
+sealed interface UpdateInstallLaunchResult {
+    data class InstallerLaunched(val sizeKb: Long) : UpdateInstallLaunchResult
+    data object NeedsUnknownSourcesPermission : UpdateInstallLaunchResult
+    data class Failed(val message: String) : UpdateInstallLaunchResult
+}
 
 data class RemoteTaskResult(
     val taskId: String,
@@ -42,6 +62,19 @@ class AntigravityBridgeClient(private val context: Context) {
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    private val healthHttp = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val downloadHttp = http.newBuilder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var cachedInstalledApkSha256: String? = null
 
     private fun normalizeBaseUrl(raw: String): String =
         raw.trim().trimEnd('/')
@@ -77,7 +110,7 @@ class AntigravityBridgeClient(private val context: Context) {
                     }
                     .get()
                     .build()
-                http.newCall(req).execute().use { resp ->
+                healthHttp.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         lastError = "HTTP ${resp.code}"
@@ -86,6 +119,9 @@ class AntigravityBridgeClient(private val context: Context) {
                     val json = JSONObject(raw)
                     val agyOk = json.optBoolean("antigravity_connected", false)
                     val apkOk = json.optBoolean("apk_available", false)
+                    val apkUpdatedMs = json.optLong("apk_updated_ms", 0L)
+                    val apkSizeBytes = json.optLong("apk_size", 0L)
+                    val apkSha256 = json.optString("apk_sha256", "").trim()
                     val transport = when {
                         isTailscaleUrl(base) -> "Tailscale HTTPS"
                         base.contains("127.0.0.1") -> "USB Tunnel"
@@ -95,7 +131,10 @@ class AntigravityBridgeClient(private val context: Context) {
                         ok = true,
                         antigravityConnected = agyOk,
                         apkAvailable = apkOk,
-                        message = if (agyOk) "Connected via $transport" else "Bridge up via $transport (Antigravity env detached)"
+                        message = if (agyOk) "Connected via $transport" else "Bridge up via $transport (Antigravity env detached)",
+                        apkUpdatedMs = apkUpdatedMs,
+                        apkSizeBytes = apkSizeBytes,
+                        apkSha256 = apkSha256
                     )
                 }
             }.getOrElse { err ->
@@ -218,19 +257,69 @@ class AntigravityBridgeClient(private val context: Context) {
         }
     }
 
+    fun getInstalledAppLastUpdateTimeMs(): Long = runCatching {
+        val pm = context.packageManager
+        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        pkgInfo.lastUpdateTime
+    }.getOrDefault(0L)
+
+    fun getInstalledApkSha256(): String {
+        cachedInstalledApkSha256?.let { return it }
+        val computed = runCatching {
+            val sourceDir = context.applicationInfo.sourceDir ?: return@runCatching ""
+            computeFileSha256(File(sourceDir))
+        }.getOrDefault("")
+        if (computed.isNotBlank()) cachedInstalledApkSha256 = computed
+        return computed
+    }
+
+    fun computeFileSha256(file: File): String {
+        if (!file.exists() || !file.isFile) return ""
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun canRequestPackageInstalls(): Boolean = runCatching {
+        context.packageManager.canRequestPackageInstalls()
+    }.getOrDefault(true)
+
+    fun openUnknownAppSourcesSettings(): Boolean = runCatching {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+
     /**
      * Downloads the latest APK from the authenticated Antigravity Host Bridge
-     * and launches Android's native package installer for OTA self-update.
+     * atomically and verifies ZIP/APK magic bytes + SHA-256.
      */
-    suspend fun downloadAndTriggerSelfUpdate(baseUrl: String, token: String): Result<String> =
+    suspend fun downloadLatestApk(baseUrl: String, token: String): Result<DownloadedApk> =
         withContext(Dispatchers.IO) {
             runCatching {
                 require(token.isNotBlank()) { "Bridge token required." }
 
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                val tmpFile = File(updatesDir, "gemini-luna-update.apk.tmp")
                 val apkFile = File(updatesDir, "gemini-luna-update.apk")
 
-                var downloaded = false
+                var downloadedSha = ""
+                var downloadedSize = 0L
                 var lastErr: Throwable? = null
                 for (base in candidateBaseUrls(baseUrl)) {
                     val attempt = runCatching {
@@ -239,31 +328,108 @@ class AntigravityBridgeClient(private val context: Context) {
                             .header("Authorization", "Bearer ${token.trim()}")
                             .get()
                             .build()
-                        http.newCall(req).execute().use { resp ->
+                        downloadHttp.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) error("APK download failed (HTTP ${resp.code})")
                             val stream = resp.body?.byteStream() ?: error("Empty APK body")
-                            apkFile.outputStream().use { out -> stream.copyTo(out) }
+                            val digest = MessageDigest.getInstance("SHA-256")
+                            val buf = ByteArray(65536)
+                            var total = 0L
+                            var headerChecked = false
+                            tmpFile.outputStream().use { out ->
+                                while (true) {
+                                    val n = stream.read(buf)
+                                    if (n <= 0) break
+                                    if (!headerChecked) {
+                                        if (n < 2 || buf[0] != 0x50.toByte() || buf[1] != 0x4B.toByte()) {
+                                            error("Downloaded file is not a valid APK")
+                                        }
+                                        headerChecked = true
+                                    }
+                                    out.write(buf, 0, n)
+                                    digest.update(buf, 0, n)
+                                    total += n
+                                }
+                            }
+                            if (total <= 0L) error("Empty APK body")
+                            if (apkFile.exists()) apkFile.delete()
+                            if (!tmpFile.renameTo(apkFile)) {
+                                tmpFile.copyTo(apkFile, overwrite = true)
+                                tmpFile.delete()
+                            }
+                            downloadedSize = total
+                            downloadedSha = digest.digest().joinToString("") { "%02x".format(it) }
                         }
                     }
-                    if (attempt.isSuccess) {
-                        downloaded = true
-                        break
-                    }
+                    if (attempt.isSuccess) break
+                    tmpFile.delete()
                     lastErr = attempt.exceptionOrNull()
                 }
-                if (!downloaded) throw (lastErr ?: IllegalStateException("APK download failed"))
-
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    apkFile
-                )
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (downloadedSize <= 0L || !apkFile.exists()) {
+                    throw (lastErr ?: IllegalStateException("APK download failed"))
                 }
-                context.startActivity(installIntent)
-                "Downloaded ${(apkFile.length() / 1024)} KB update — confirm install on screen."
+                DownloadedApk(file = apkFile, sizeBytes = downloadedSize, sha256 = downloadedSha)
             }
         }
+
+    fun launchPackageInstaller(apkFile: File): UpdateInstallLaunchResult {
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
+            return UpdateInstallLaunchResult.Failed("Downloaded APK missing")
+        }
+        if (!canRequestPackageInstalls()) {
+            return UpdateInstallLaunchResult.NeedsUnknownSourcesPermission
+        }
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(installIntent)
+            UpdateInstallLaunchResult.InstallerLaunched(apkFile.length() / 1024L)
+        }.getOrElse { err ->
+            UpdateInstallLaunchResult.Failed(err.message ?: "Could not launch installer")
+        }
+    }
+
+    /**
+     * Downloads the latest APK from the authenticated Antigravity Host Bridge
+     * and launches Android's native package installer for OTA self-update.
+     */
+    suspend fun downloadAndTriggerSelfUpdate(baseUrl: String, token: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val downloaded = downloadLatestApk(baseUrl, token).getOrThrow()
+                when (val launched = launchPackageInstaller(downloaded.file)) {
+                    is UpdateInstallLaunchResult.InstallerLaunched ->
+                        "Downloaded ${launched.sizeKb} KB update — confirm install on screen."
+                    UpdateInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                        openUnknownAppSourcesSettings()
+                        "Allow 'Install unknown apps' for Luna, then tap Update Ready."
+                    }
+                    is UpdateInstallLaunchResult.Failed -> error(launched.message)
+                }
+            }
+        }
+
+    companion object {
+        fun isNewerApkAvailable(
+            health: BridgeHealth,
+            installedLastUpdateMs: Long,
+            installedSha256: String
+        ): Boolean {
+            if (!health.ok || !health.apkAvailable) return false
+            if (health.apkSha256.isNotBlank() && installedSha256.isNotBlank()) {
+                if (health.apkSha256.equals(installedSha256, ignoreCase = true)) {
+                    return false
+                }
+                return health.apkUpdatedMs <= 0L || installedLastUpdateMs <= 0L ||
+                    health.apkUpdatedMs > installedLastUpdateMs - 10_000L
+            }
+            return health.apkUpdatedMs > installedLastUpdateMs
+        }
+    }
 }

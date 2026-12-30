@@ -328,6 +328,17 @@ class CharmStorage(context: Context) {
         prefs.edit().putString(KEY_SELF_RULES, arr.toString()).apply()
     }
 
+    fun loadLastPromptedApkMs(): Long = prefs.getLong(KEY_LAST_PROMPTED_APK_MS, 0L)
+
+    fun loadLastPromptedApkSha256(): String = prefs.getString(KEY_LAST_PROMPTED_APK_SHA256, "") ?: ""
+
+    fun saveLastPromptedApk(updatedMs: Long, sha256: String) {
+        prefs.edit()
+            .putLong(KEY_LAST_PROMPTED_APK_MS, updatedMs)
+            .putString(KEY_LAST_PROMPTED_APK_SHA256, sha256.trim())
+            .apply()
+    }
+
     companion object {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_GOOGLE_CLIENT_ID = "google_oauth_client_id"
@@ -357,5 +368,7 @@ class CharmStorage(context: Context) {
         private const val KEY_PINBALL_BEST = "pinball_best"
         private const val KEY_MINI_APPS = "luna_mini_apps"
         private const val KEY_SELF_RULES = "luna_self_rules"
+        private const val KEY_LAST_PROMPTED_APK_MS = "last_prompted_apk_ms"
+        private const val KEY_LAST_PROMPTED_APK_SHA256 = "last_prompted_apk_sha256"
     }
 }

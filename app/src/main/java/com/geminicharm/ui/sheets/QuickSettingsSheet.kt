@@ -94,6 +94,8 @@ fun QuickSettingsSheet(
     onOpenAccessibilitySettings: () -> Unit,
     isBridgeBusy: Boolean,
     bridgeStatus: String?,
+    hasPendingApkUpdate: Boolean = false,
+    needsInstallPermission: Boolean = false,
     onTestBridge: () -> Unit,
     onInstallSelfUpdate: () -> Unit,
     onLockNow: () -> Unit,
@@ -176,12 +178,28 @@ fun QuickSettingsSheet(
                         fontSize = 12.sp
                     )
                 }
-                OutlinedButton(
-                    onClick = onInstallSelfUpdate,
-                    enabled = !isBridgeBusy,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Update APK", fontSize = 12.sp)
+                if (hasPendingApkUpdate) {
+                    Button(
+                        onClick = onInstallSelfUpdate,
+                        enabled = !isBridgeBusy,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF3BF0C5))
+                    ) {
+                        Text(
+                            if (needsInstallPermission) "Allow Install" else "Install Update",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onInstallSelfUpdate,
+                        enabled = !isBridgeBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Update APK", fontSize = 12.sp)
+                    }
                 }
             }
 

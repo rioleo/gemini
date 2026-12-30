@@ -179,6 +179,14 @@ data class LunaMiniApp(
     val isBuiltInSample: Boolean = false
 )
 
+data class PendingApkUpdate(
+    val updatedMs: Long = 0L,
+    val sha256: String = "",
+    val downloadedFilePath: String? = null,
+    val needsInstallPermission: Boolean = false,
+    val awaitIdleToPrompt: Boolean = false
+)
+
 data class CharmConfig(
     val apiKey: String = "",
     val liveModel: String = "gemini-live-1",

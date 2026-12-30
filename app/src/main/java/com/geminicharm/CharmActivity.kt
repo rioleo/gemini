@@ -32,6 +32,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -261,7 +263,8 @@ class CharmActivity : AppCompatActivity() {
                             onToggleVision = { triggerVisionWithPermission() },
                             onSwitchCamera = { viewModel.switchCameraFacing() },
                             onCameraFrame = { viewModel.onCameraFrameCaptured(it) },
-                            onOpenSettings = { openProtectedOverlay(ActiveOverlay.SETTINGS) }
+                            onOpenSettings = { openProtectedOverlay(ActiveOverlay.SETTINGS) },
+                            onInstallPendingUpdate = { viewModel.installPendingOrLatestUpdate() }
                         )
 
                         // Swipe-Down: Conversation History, Errands & Memory Vault
@@ -338,8 +341,10 @@ class CharmActivity : AppCompatActivity() {
                                 onOpenAccessibilitySettings = { openAccessibilitySettings() },
                                 isBridgeBusy = state.isBridgeBusy,
                                 bridgeStatus = state.bridgeStatus,
+                                hasPendingApkUpdate = state.pendingApkUpdate != null,
+                                needsInstallPermission = state.pendingApkUpdate?.needsInstallPermission == true,
                                 onTestBridge = { viewModel.testAntigravityBridge() },
-                                onInstallSelfUpdate = { viewModel.installLatestSelfUpdate() },
+                                onInstallSelfUpdate = { viewModel.installPendingOrLatestUpdate() },
                                 onLockNow = {
                                     overlay = ActiveOverlay.NONE
                                     viewModel.lockNow()
@@ -709,7 +714,8 @@ private fun CharmMainStage(
     onToggleVision: () -> Unit,
     onSwitchCamera: () -> Unit,
     onCameraFrame: (ByteArray) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onInstallPendingUpdate: () -> Unit
 ) {
     val palette = state.persona.palette
     var showVolumeSlider by remember { mutableStateOf(false) }
@@ -733,6 +739,37 @@ private fun CharmMainStage(
             onPetAvatar = onPetAvatar,
             onDoubleTapVision = onToggleVision
         )
+
+        // Subtle top-left OTA update pill whenever a newer APK is ready to install
+        val pendingUpdate = state.pendingApkUpdate
+        if (pendingUpdate != null && !state.cameraVisionEnabled) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF0E1D1A).copy(alpha = 0.92f))
+                    .border(1.dp, Color(0xFF3BF0C5).copy(alpha = 0.75f), CircleShape)
+                    .clickable { onInstallPendingUpdate() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SystemUpdate,
+                    contentDescription = "Install Update",
+                    tint = Color(0xFF3BF0C5),
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (pendingUpdate.needsInstallPermission) "Allow Install" else "Update Ready",
+                    color = Color(0xFF3BF0C5),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
 
         // Minimal top-right bar: Transcript Visualizer toggle, Quick Volume, Settings
         Column(
