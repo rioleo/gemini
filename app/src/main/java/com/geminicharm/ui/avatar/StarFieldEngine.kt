@@ -14,6 +14,7 @@ import com.geminicharm.model.AvatarForm
 import com.geminicharm.model.AvatarMood
 import com.geminicharm.model.AvatarPalette
 import com.geminicharm.model.CharmPersona
+import com.geminicharm.model.FaceGazeState
 import com.geminicharm.model.LiveConnectionState
 import com.geminicharm.model.MotionState
 import kotlin.math.PI
@@ -121,6 +122,9 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
     var parallaxY = 0f
     var yawTilt = 0f
     var pitchTilt = 0f
+    var faceOffsetX = 0f
+    var faceOffsetY = 0f
+    var faceScaleBoost = 0f
     var centerYFrac = 0.43f
 
     // Smoothly damped semantic sentiment & conversational context channels
@@ -200,6 +204,7 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         outputLevel: Float,
         motion: MotionState,
         context: StarFieldContext,
+        faceGaze: FaceGazeState = FaceGazeState(),
         targetCenterYFraction: Float = 0.43f
     ) {
         val dt = dtRaw.coerceIn(0.001f, 0.05f)
@@ -232,10 +237,20 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         val targetVoice = maxOf(smoothInput, smoothOutput)
         smoothVoice = damp(smoothVoice, targetVoice, 18f, dt)
 
+        val nowMs = System.currentTimeMillis()
+        val faceFresh = faceGaze.detected || (faceGaze.lastSeenMs > 0L && nowMs - faceGaze.lastSeenMs < 2200L)
+        val targetFaceX = if (faceFresh) faceGaze.x.coerceIn(-1f, 1f) else 0f
+        val targetFaceY = if (faceFresh) faceGaze.y.coerceIn(-1f, 1f) else 0f
+        val targetFaceScale = if (faceFresh) ((faceGaze.scale - 0.22f) * 0.28f).coerceIn(-0.04f, 0.08f) else 0f
+        val faceLambda = if (faceFresh) 4.4f else 1.4f
+        faceOffsetX = damp(faceOffsetX, targetFaceX, faceLambda, dt)
+        faceOffsetY = damp(faceOffsetY, targetFaceY, faceLambda, dt)
+        faceScaleBoost = damp(faceScaleBoost, targetFaceScale, 2.2f, dt)
+
         val targetTiltX = (-motion.gravityX * 5.6f).coerceIn(-56f, 56f)
         val targetTiltY = if (motion.isUpsideDown) -42f else ((motion.gravityY - 7.5f) * 3.8f).coerceIn(-34f, 34f)
-        val targetYawTilt = (-motion.gravityX * 0.048f).coerceIn(-0.45f, 0.45f)
-        val targetPitchTilt = ((motion.gravityY - 7.5f) * 0.036f).coerceIn(-0.38f, 0.38f)
+        val targetYawTilt = ((-motion.gravityX * 0.048f) + faceOffsetX * 0.44f).coerceIn(-0.68f, 0.68f)
+        val targetPitchTilt = (((motion.gravityY - 7.5f) * 0.036f) + faceOffsetY * 0.28f).coerceIn(-0.52f, 0.52f)
 
         parallaxX = damp(parallaxX, targetTiltX, 6.5f, dt)
         parallaxY = damp(parallaxY, targetTiltY, 6.5f, dt)
@@ -380,17 +395,21 @@ internal fun DrawScope.renderStarField(
 ) {
     val palette = persona.palette
     val minDim = min(size.width, size.height)
-    // Condensed jewel-like ethereal cluster proportions
-    val cloudRadius = minDim * 0.285f
+    // Condensed jewel-like ethereal cluster proportions (with subtle proximity bloom when leaning in)
+    val cloudRadius = minDim * (0.285f + sim.faceScaleBoost * 0.25f)
 
-    // Organic center float modulated by breath, warmth buoyancy, and curiosity lean
+    // Organic center float modulated by breath, warmth buoyancy, curiosity lean, and front-camera face tracking
     val floatAmpY = minDim * (0.010f + sim.warmth * 0.005f + sim.arousal * 0.004f)
     val floatAmpX = minDim * (0.004f + sim.curiosity * 0.006f)
     val floatY = sin(sim.breathAngle) * floatAmpY - sim.warmth * minDim * 0.008f
     val floatX = cos(sim.breathAngle * 0.5f + sim.pitchPhase) * floatAmpX
+    val faceShiftX = sim.faceOffsetX * size.width * 0.27f
+    val faceShiftY = sim.faceOffsetY * size.height * 0.085f
     val center = Offset(
-        x = size.width * 0.5f + sim.parallaxX + floatX,
-        y = size.height * sim.centerYFrac + sim.parallaxY + floatY
+        x = (size.width * 0.5f + sim.parallaxX + floatX + faceShiftX)
+            .coerceIn(cloudRadius * 0.72f, size.width - cloudRadius * 0.72f),
+        y = (size.height * sim.centerYFrac + sim.parallaxY + floatY + faceShiftY)
+            .coerceIn(cloudRadius * 0.68f, size.height * 0.62f)
     )
 
     val isListening = mood == AvatarMood.LISTENING || sim.smoothInput > 0.04f
@@ -414,8 +433,8 @@ internal fun DrawScope.renderStarField(
             tintWeight = 0.26f,
             valence = sim.valence
         )
-        val bx = (bg.xNorm * size.width + sim.parallaxX * 0.14f).mod(size.width)
-        val by = (bg.yNorm * size.height + sim.parallaxY * 0.14f).mod(size.height)
+        val bx = (bg.xNorm * size.width + sim.parallaxX * 0.14f - sim.faceOffsetX * 26f).mod(size.width)
+        val by = (bg.yNorm * size.height + sim.parallaxY * 0.14f - sim.faceOffsetY * 14f).mod(size.height)
         drawCircle(
             color = c.copy(alpha = (0.04f + tw * (0.12f + sim.momentum * 0.05f)) * sleepyDim),
             radius = bg.radius * deepScale,

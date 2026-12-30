@@ -95,6 +95,9 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraVersion")
     implementation("androidx.camera:camera-video:$cameraVersion")
 
+    // On-device bundled ML Kit Face Detection for subtle front-camera star cluster gaze parallax
+    implementation("com.google.mlkit:face-detection:16.1.7")
+
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")

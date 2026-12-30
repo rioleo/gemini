@@ -57,6 +57,7 @@ class CharmStorage(context: Context) {
             biometricLockEnabled = prefs.getBoolean(KEY_BIOMETRIC_LOCK, false),
             volumeButtonPtt = prefs.getBoolean(KEY_VOL_PTT, false),
             hapticsEnabled = prefs.getBoolean(KEY_HAPTICS, true),
+            faceTrackingEnabled = prefs.getBoolean(KEY_FACE_TRACKING, true),
             safetyLevel = SafetyLevel.STANDARD,
             personalContextEnabled = prefs.getBoolean(KEY_PERSONAL_CTX, true)
         )
@@ -82,6 +83,7 @@ class CharmStorage(context: Context) {
             .putBoolean(KEY_BIOMETRIC_LOCK, config.biometricLockEnabled)
             .putBoolean(KEY_VOL_PTT, config.volumeButtonPtt)
             .putBoolean(KEY_HAPTICS, config.hapticsEnabled)
+            .putBoolean(KEY_FACE_TRACKING, config.faceTrackingEnabled)
             .putString(KEY_SAFETY_LEVEL, config.safetyLevel.name)
             .putBoolean(KEY_PERSONAL_CTX, config.personalContextEnabled)
             .apply()
@@ -354,6 +356,7 @@ class CharmStorage(context: Context) {
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock"
         private const val KEY_VOL_PTT = "vol_ptt_v2"
         private const val KEY_HAPTICS = "haptics"
+        private const val KEY_FACE_TRACKING = "face_tracking_enabled"
         private const val KEY_SAFETY_LEVEL = "safety_level"
         private const val KEY_PERSONAL_CTX = "personal_ctx"
         private const val KEY_NAME = "persona_name"

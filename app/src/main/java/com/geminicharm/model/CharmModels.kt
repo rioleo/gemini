@@ -168,6 +168,20 @@ data class MotionState(
     val batteryPercent: Int = 100
 )
 
+/**
+ * Normalized front-camera face position in screen coordinates:
+ * - x in [-1f, +1f]: -1 = left edge of device, +1 = right edge of device (mirrored for user)
+ * - y in [-1f, +1f]: -1 = top of device, +1 = bottom of device
+ * - scale in [0f, 1f]: relative face width in frame (proximity cue)
+ */
+data class FaceGazeState(
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val scale: Float = 0f,
+    val detected: Boolean = false,
+    val lastSeenMs: Long = 0L
+)
+
 data class LunaMiniApp(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -202,6 +216,7 @@ data class CharmConfig(
     val biometricLockEnabled: Boolean = false,
     val volumeButtonPtt: Boolean = false,
     val hapticsEnabled: Boolean = true,
+    val faceTrackingEnabled: Boolean = true,
     val safetyLevel: SafetyLevel = SafetyLevel.STANDARD,
     val personalContextEnabled: Boolean = true
 ) {

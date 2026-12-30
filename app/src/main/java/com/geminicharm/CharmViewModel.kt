@@ -40,6 +40,7 @@ import com.geminicharm.model.CharmPersona
 import com.geminicharm.model.CharmTask
 import com.geminicharm.model.CharmVoice
 import com.geminicharm.model.ChatMessage
+import com.geminicharm.model.FaceGazeState
 import com.geminicharm.model.LiveConnectionState
 import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.model.LunaSelfRule
@@ -54,6 +55,7 @@ import com.geminicharm.tools.LunaActionEngine
 import com.geminicharm.ui.avatar.SemanticStarFieldAnalyzer
 import com.geminicharm.ui.avatar.StarFieldContext
 import com.geminicharm.ui.vision.LunaCameraCapture
+import com.geminicharm.ui.vision.LunaFaceGazeTracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -116,10 +118,12 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private val workspaceBridge = GoogleWorkspaceBridge(application)
     private val actionEngine = LunaActionEngine(application)
     private val antigravityBridge = AntigravityBridgeClient(application)
+    private val faceGazeTracker = LunaFaceGazeTracker(application)
     val googleOAuthManager = GoogleOAuthManager(application)
 
     // High-frequency streams isolated from CharmUiState to avoid full-tree recompositions
     val motionState: StateFlow<MotionState> = motionEngine.motionState
+    val faceGazeState: StateFlow<FaceGazeState> = faceGazeTracker.faceGaze
     private val _audioLevels = MutableStateFlow(AudioLevelState())
     val audioLevels: StateFlow<AudioLevelState> = _audioLevels.asStateFlow()
 
@@ -162,6 +166,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private var lastUpdateCheckMs: Long = 0L
     @Volatile
     private var isForegrounded: Boolean = false
+    @Volatile
+    private var isCapturingMedia: Boolean = false
 
     private val audioEngine = CharmAudioEngine(
         context = application,
@@ -227,6 +233,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         onSetMood = { mood -> setTemporaryMood(mood, 6000L) },
         onToggleCamera = { enabled ->
             _uiState.update { it.copy(cameraVisionEnabled = enabled) }
+            syncFaceTrackingState()
         },
         onCreateMiniApp = { prompt -> generateAndLaunchMiniApp(prompt) },
         onUpgradeMiniApp = { title, improvement -> upgradeMiniAppByTitle(title, improvement) },
@@ -428,6 +435,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppForegrounded() {
         isForegrounded = true
         motionEngine.start()
+        syncFaceTrackingState()
         val pending = _uiState.value.pendingApkUpdate
         if (pending != null && pending.needsInstallPermission && antigravityBridge.canRequestPackageInstalls()) {
             val file = pending.downloadedFilePath?.let(::File)
@@ -441,6 +449,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppBackgrounded() {
         isForegrounded = false
         motionEngine.stop()
+        faceGazeTracker.stop(resetToCenter = false)
         updatePollJob?.cancel()
         updatePollJob = null
     }
@@ -448,6 +457,25 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppStopped() {
         if (_uiState.value.config.biometricLockEnabled) {
             _uiState.update { it.copy(isLockedByBiometric = true) }
+            syncFaceTrackingState()
+        }
+    }
+
+    fun syncFaceTrackingState() {
+        val state = _uiState.value
+        val owner = lifecycleOwnerRef?.get()
+        val shouldTrack = isForegrounded &&
+            state.config.faceTrackingEnabled &&
+            !state.isLockedByBiometric &&
+            !state.cameraVisionEnabled &&
+            state.activeMiniApp?.usesCamera != true &&
+            !isCapturingMedia &&
+            owner != null &&
+            faceGazeTracker.hasCameraPermission()
+        if (shouldTrack && owner != null) {
+            faceGazeTracker.start(owner)
+        } else {
+            faceGazeTracker.stop(resetToCenter = !state.config.faceTrackingEnabled)
         }
     }
 
@@ -583,6 +611,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleCameraVision() {
         hapticTick(strong = false)
         updateVisualState { it.copy(cameraVisionEnabled = !it.cameraVisionEnabled) }
+        syncFaceTrackingState()
     }
 
     fun switchCameraFacing() {
@@ -592,6 +621,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun attachLifecycleOwner(owner: LifecycleOwner) {
         lifecycleOwnerRef = WeakReference(owner)
+        syncFaceTrackingState()
     }
 
     fun onCameraFrameCaptured(jpegBytes: ByteArray) {
@@ -624,6 +654,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         hapticTick(strong = true)
         _uiState.update { it.copy(isLockedByBiometric = false) }
         setTemporaryMood(AvatarMood.HAPPY, 2500L)
+        syncFaceTrackingState()
         maybeLaunchDeferredApkInstaller()
         viewModelScope.launch { checkForBridgeAppUpdate(manualTest = false) }
     }
@@ -631,6 +662,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun lockNow() {
         stopLiveSession()
         _uiState.update { it.copy(isLockedByBiometric = true, cameraVisionEnabled = false) }
+        syncFaceTrackingState()
     }
 
     fun sendTextMessage(prompt: String) {
@@ -853,7 +885,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateConfig(transform: (CharmConfig) -> CharmConfig) {
-        val next = transform(_uiState.value.config)
+        val prev = _uiState.value.config
+        val next = transform(prev)
         storage.saveConfig(next)
         _uiState.update {
             it.copy(
@@ -861,6 +894,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 errorMessage = null,
                 isLockedByBiometric = if (!next.biometricLockEnabled) false else it.isLockedByBiometric
             )
+        }
+        if (prev.faceTrackingEnabled != next.faceTrackingEnabled ||
+            prev.biometricLockEnabled != next.biometricLockEnabled
+        ) {
+            syncFaceTrackingState()
         }
     }
 
@@ -988,10 +1026,12 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun launchMiniApp(app: LunaMiniApp) {
         hapticTick(strong = false)
         _uiState.update { it.copy(activeMiniApp = app, cameraVisionEnabled = false) }
+        syncFaceTrackingState()
     }
 
     fun closeActiveMiniApp() {
         _uiState.update { it.copy(activeMiniApp = null) }
+        syncFaceTrackingState()
         maybeLaunchDeferredApkInstaller()
     }
 
@@ -1494,12 +1534,20 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     showBanner("Recording ${clampedVideoSec}s clip for Antigravity...")
-                    videoMp4Bytes = LunaCameraCapture.recordShortVideoMp4(
-                        context = app,
-                        lifecycleOwner = owner,
-                        durationMs = clampedVideoSec * 1000L,
-                        useFrontCamera = useFront
-                    )
+                    isCapturingMedia = true
+                    faceGazeTracker.stop(resetToCenter = false)
+                    delay(80L)
+                    videoMp4Bytes = try {
+                        LunaCameraCapture.recordShortVideoMp4(
+                            context = app,
+                            lifecycleOwner = owner,
+                            durationMs = clampedVideoSec * 1000L,
+                            useFrontCamera = useFront
+                        )
+                    } finally {
+                        isCapturingMedia = false
+                        syncFaceTrackingState()
+                    }
                     if (videoMp4Bytes == null && freshCameraFrames.isNotEmpty()) {
                         videoFrames = freshCameraFrames
                     }
@@ -1513,11 +1561,19 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(isBridgeBusy = true, bridgeStatus = "Snapping photo for Antigravity...")
                 }
                 showBanner("Snapping photo for Antigravity...")
-                photoBytes = LunaCameraCapture.captureSinglePhotoJpeg(
-                    context = app,
-                    lifecycleOwner = owner,
-                    useFrontCamera = useFront
-                )
+                isCapturingMedia = true
+                faceGazeTracker.stop(resetToCenter = false)
+                delay(80L)
+                photoBytes = try {
+                    LunaCameraCapture.captureSinglePhotoJpeg(
+                        context = app,
+                        lifecycleOwner = owner,
+                        useFrontCamera = useFront
+                    )
+                } finally {
+                    isCapturingMedia = false
+                    syncFaceTrackingState()
+                }
             }
 
             val mediaBundle = DelegatedMediaBundle(
@@ -1660,6 +1716,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 put("customPrompt", p.customPrompt)
                 put("charmBezelMode", c.charmBezelMode)
                 put("hapticsEnabled", c.hapticsEnabled)
+                put("faceTrackingEnabled", c.faceTrackingEnabled)
                 put("volumeButtonPtt", c.volumeButtonPtt)
                 put("personalContextEnabled", c.personalContextEnabled)
                 put("liveModel", c.liveModel)
@@ -1746,6 +1803,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             if (patch.has("hapticsEnabled")) {
                 next = next.copy(hapticsEnabled = patch.optBoolean("hapticsEnabled", cur.hapticsEnabled))
                 applied.add("hapticsEnabled=${next.hapticsEnabled}")
+            }
+            if (patch.has("faceTrackingEnabled")) {
+                next = next.copy(faceTrackingEnabled = patch.optBoolean("faceTrackingEnabled", cur.faceTrackingEnabled))
+                applied.add("faceTrackingEnabled=${next.faceTrackingEnabled}")
             }
             if (patch.has("volumeButtonPtt")) {
                 next = next.copy(volumeButtonPtt = patch.optBoolean("volumeButtonPtt", cur.volumeButtonPtt))
@@ -2020,6 +2081,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         liveClient.disconnect()
         audioEngine.release()
         motionEngine.stop()
+        faceGazeTracker.release()
         runCatching {
             fallbackTts?.stop()
             fallbackTts?.shutdown()

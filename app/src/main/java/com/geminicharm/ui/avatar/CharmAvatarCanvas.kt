@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import com.geminicharm.model.AvatarMood
 import com.geminicharm.model.CharmPersona
+import com.geminicharm.model.FaceGazeState
 import com.geminicharm.model.LiveConnectionState
 import com.geminicharm.model.MotionState
 
@@ -40,6 +41,7 @@ fun CharmAvatarCanvas(
     onDoubleTapVision: () -> Unit,
     modifier: Modifier = Modifier,
     starFieldContext: StarFieldContext = StarFieldContext(),
+    faceGaze: FaceGazeState = FaceGazeState(),
     centerYFraction: Float = 0.43f
 ) {
     val sim = remember { StarFieldSimState(persona.form) }
@@ -51,6 +53,7 @@ fun CharmAvatarCanvas(
     val latestOutputLevel by rememberUpdatedState(outputLevel)
     val latestMotion by rememberUpdatedState(motion)
     val latestContext by rememberUpdatedState(starFieldContext)
+    val latestFaceGaze by rememberUpdatedState(faceGaze)
     val latestCenterYFraction by rememberUpdatedState(centerYFraction)
 
     var frameTick by remember { mutableLongStateOf(0L) }
@@ -73,6 +76,7 @@ fun CharmAvatarCanvas(
                     outputLevel = latestOutputLevel,
                     motion = latestMotion,
                     context = latestContext,
+                    faceGaze = latestFaceGaze,
                     targetCenterYFraction = latestCenterYFraction
                 )
                 frameTick++

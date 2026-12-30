@@ -35,6 +35,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -74,6 +76,7 @@ fun QuickSettingsSheet(
     onSelectAccessory: (AvatarAccessory) -> Unit,
     onSelectVoice: (CharmVoice) -> Unit,
     onUpdateConfig: ((CharmConfig) -> CharmConfig) -> Unit,
+    onToggleFaceTracking: (Boolean) -> Unit,
     onAutoDetectModel: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenMinigames: () -> Unit,
@@ -299,6 +302,37 @@ fun QuickSettingsSheet(
                     text = googleAuthStatus,
                     color = palette.core,
                     fontSize = 11.sp
+                )
+            }
+        }
+
+        // 3. Presence: Face-Following Star Cluster
+        SectionCard(title = "Presence") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "Face-Following Star Cluster",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "On-device front camera shifts and tilts Luna toward your face (left/right). Never leaves your phone.",
+                        color = Color(0xFF8B97B8),
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = config.faceTrackingEnabled,
+                    onCheckedChange = onToggleFaceTracking,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.Black,
+                        checkedTrackColor = palette.primary
+                    )
                 )
             }
         }

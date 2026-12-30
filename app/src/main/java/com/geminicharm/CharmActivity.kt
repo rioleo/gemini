@@ -93,6 +93,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.geminicharm.agent.LunaAccessibilityAgent
 import com.geminicharm.assist.CharmWakeToken
+import com.geminicharm.model.FaceGazeState
 import com.geminicharm.model.LiveConnectionState
 import com.geminicharm.model.MotionState
 import com.geminicharm.ui.avatar.CharmAvatarCanvas
@@ -114,6 +115,9 @@ class CharmActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
+        if (grants[Manifest.permission.CAMERA] == true) {
+            viewModel.syncFaceTrackingState()
+        }
         if (grants[Manifest.permission.RECORD_AUDIO] == true) {
             viewModel.startLiveSession()
         }
@@ -252,6 +256,7 @@ class CharmActivity : AppCompatActivity() {
                             state = state,
                             motionFlow = viewModel.motionState,
                             audioLevelsFlow = viewModel.audioLevels,
+                            faceGazeFlow = viewModel.faceGazeState,
                             voiceVolumeFraction = voiceVolumeFraction,
                             onVolumeChange = { frac ->
                                 voiceVolumeFraction = frac
@@ -312,6 +317,18 @@ class CharmActivity : AppCompatActivity() {
                                 onSelectAccessory = { viewModel.setPersonaAccessory(it) },
                                 onSelectVoice = { viewModel.setPersonaVoice(it) },
                                 onUpdateConfig = { viewModel.updateConfig(it) },
+                                onToggleFaceTracking = { enabled ->
+                                    viewModel.updateConfig { it.copy(faceTrackingEnabled = enabled) }
+                                    if (enabled) {
+                                        val hasCam = ContextCompat.checkSelfPermission(
+                                            this@CharmActivity,
+                                            Manifest.permission.CAMERA
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!hasCam) {
+                                            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                                        }
+                                    }
+                                },
                                 onAutoDetectModel = { viewModel.autoDetectLiveModel() },
                                 onOpenHistory = { overlay = ActiveOverlay.HISTORY },
                                 onOpenMinigames = { overlay = ActiveOverlay.MINIGAMES },
@@ -673,12 +690,14 @@ private fun LunaAvatarLayer(
     state: CharmUiState,
     motionFlow: StateFlow<MotionState>,
     audioLevelsFlow: StateFlow<AudioLevelState>,
+    faceGazeFlow: StateFlow<FaceGazeState>,
     centerYFraction: Float,
     onPetAvatar: () -> Unit,
     onDoubleTapVision: () -> Unit
 ) {
     val motion by motionFlow.collectAsState()
     val levels by audioLevelsFlow.collectAsState()
+    val faceGaze by faceGazeFlow.collectAsState()
 
     val visualLiveState = when {
         state.liveState == LiveConnectionState.CONNECTING -> LiveConnectionState.CONNECTING
@@ -696,6 +715,7 @@ private fun LunaAvatarLayer(
         onPetAvatar = onPetAvatar,
         onDoubleTapVision = onDoubleTapVision,
         starFieldContext = state.starFieldContext,
+        faceGaze = faceGaze,
         centerYFraction = centerYFraction,
         modifier = Modifier.fillMaxSize()
     )
@@ -706,6 +726,7 @@ private fun CharmMainStage(
     state: CharmUiState,
     motionFlow: StateFlow<MotionState>,
     audioLevelsFlow: StateFlow<AudioLevelState>,
+    faceGazeFlow: StateFlow<FaceGazeState>,
     voiceVolumeFraction: Float,
     onVolumeChange: (Float) -> Unit,
     onRefreshVolume: () -> Unit,
@@ -736,6 +757,7 @@ private fun CharmMainStage(
             state = state,
             motionFlow = motionFlow,
             audioLevelsFlow = audioLevelsFlow,
+            faceGazeFlow = faceGazeFlow,
             centerYFraction = if (showTranscriptVisualizer) 0.34f else 0.43f,
             onPetAvatar = onPetAvatar,
             onDoubleTapVision = onToggleVision
