@@ -30,6 +30,8 @@ import kotlin.random.Random
 private const val TWO_PI = (2.0 * PI).toFloat()
 private const val DEFAULT_STAR_SIZE_SCALE = 2.0f
 
+private fun lerpF(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
 /**
  * Deterministic 3D star particle belonging to Luna's semi-organized iridescent star cloud.
  */
@@ -139,6 +141,7 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
     var momentum = 0f
     var orderFactor = 0.42f
     var surgeEnergy = 0f
+    var zenCalm = 1f
 
     // Smooth topic blend weights (prevents abrupt visual switches when topic shifts)
     var wAnalytic = 0f
@@ -282,50 +285,65 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         val isSpeaking = mood == AvatarMood.SPEAKING || smoothOutput > 0.04f
         val isThinking = mood == AvatarMood.THINKING || liveState == LiveConnectionState.CONNECTING
 
+        val zenTarget = when {
+            isListening || isSpeaking || smoothVoice > 0.04f -> 0f
+            mood == AvatarMood.EXCITED || mood == AvatarMood.DIZZY || mood == AvatarMood.SURPRISED -> 0f
+            isThinking -> 0.58f
+            mood == AvatarMood.HAPPY || mood == AvatarMood.CURIOUS || mood == AvatarMood.PROUD || mood == AvatarMood.LOVE -> 0.45f
+            else -> 1f
+        } * (1f - (surgeEnergy * 0.85f).coerceIn(0f, 0.85f))
+        zenCalm = damp(zenCalm, zenTarget.coerceIn(0f, 1f), 1.8f, dt)
+
         val targetOrder = when {
             isListening -> 0.86f
-            isThinking -> 0.74f
+            isThinking -> 0.78f
             isSpeaking -> 0.54f + focus * 0.14f
-            else -> (0.34f + focus * 0.34f + wAnalytic * 0.22f + wPlanning * 0.16f - wCreative * 0.10f)
-                .coerceIn(0.24f, 0.88f)
+            else -> (0.48f + focus * 0.28f + wAnalytic * 0.18f + wPlanning * 0.14f - wCreative * 0.06f)
+                .coerceIn(0.38f, 0.90f)
         }
         orderFactor = damp(orderFactor, targetOrder, 2.6f, dt)
 
-        // Continuous angular velocities modulated smoothly by mood + sentiment + topic
+        // Continuous angular velocities modulated smoothly by mood + sentiment + zen calmness
         val moodSpeed = when (mood) {
             AvatarMood.EXCITED -> 1.55f
-            AvatarMood.THINKING -> 1.75f
+            AvatarMood.THINKING -> 0.88f
             AvatarMood.DIZZY -> 2.45f
-            AvatarMood.SLEEPY -> 0.45f
-            AvatarMood.CHARGING -> 0.65f
+            AvatarMood.SLEEPY -> 0.42f
+            AvatarMood.CHARGING -> 0.58f
             AvatarMood.LISTENING -> 1.15f
             AvatarMood.SPEAKING -> 1.28f
-            AvatarMood.CURIOUS -> 1.20f
+            AvatarMood.CURIOUS -> 1.05f
             else -> 1.0f
         }
-        val semanticSpeed = 0.82f + arousal * 0.68f + curiosity * 0.20f + surgeEnergy * 0.45f +
-            wUrgent * 0.35f - wEmpathetic * 0.12f
-        val baseOmega = (TWO_PI / 26f) * moodSpeed * semanticSpeed
+        val effectiveArousal = arousal * (1f - zenCalm * 0.65f)
+        val effectiveCuriosity = curiosity * (1f - zenCalm * 0.55f)
+        val zenOrbitScale = lerpF(1.0f, 0.34f, zenCalm)
+        val semanticSpeed = 0.82f + effectiveArousal * 0.68f + effectiveCuriosity * 0.20f + surgeEnergy * 0.45f +
+            wUrgent * 0.35f * (1f - zenCalm * 0.70f) - wEmpathetic * 0.12f
+        val baseOmega = (TWO_PI / 26f) * moodSpeed * semanticSpeed * zenOrbitScale
 
         tier0Yaw = wrapAngle(tier0Yaw + dt * baseOmega * (1.18f + wAnalytic * 0.15f))
         tier1Yaw = wrapAngle(tier1Yaw + dt * baseOmega * (0.86f + wCreative * 0.22f))
-        tier2Yaw = wrapAngle(tier2Yaw + dt * baseOmega * (-0.42f - curiosity * 0.24f))
+        tier2Yaw = wrapAngle(tier2Yaw + dt * baseOmega * (-0.42f - effectiveCuriosity * 0.24f))
 
-        val pitchSpeed = (TWO_PI / 52f) * (0.85f + curiosity * 0.55f + wCreative * 0.35f)
+        val pitchSpeed = (TWO_PI / 52f) * (0.85f + effectiveCuriosity * 0.55f + wCreative * 0.35f) *
+            lerpF(1.0f, 0.38f, zenCalm)
         pitchPhase = wrapAngle(pitchPhase + dt * pitchSpeed)
 
-        val breathRate = (TWO_PI / 5.4f) * (0.78f + arousal * 0.58f + smoothVoice * 0.35f -
-            (if (mood == AvatarMood.SLEEPY) 0.30f else 0f))
+        val breathRate = (TWO_PI / 5.4f) * (0.78f + effectiveArousal * 0.58f + smoothVoice * 0.35f -
+            (if (mood == AvatarMood.SLEEPY) 0.30f else 0f)) * lerpF(1.0f, 0.44f, zenCalm)
         breathAngle = wrapAngle(breathAngle + dt * breathRate)
 
-        val flowRate = 0.65f + arousal * 0.85f + wCreative * 0.45f + curiosity * 0.30f + surgeEnergy * 0.55f
+        val flowRate = (0.65f + effectiveArousal * 0.85f + wCreative * 0.45f * (1f - zenCalm * 0.55f) +
+            effectiveCuriosity * 0.30f + surgeEnergy * 0.55f) * lerpF(1.0f, 0.28f, zenCalm)
         flowTime = (flowTime + dt * flowRate) % 1000f
 
-        val shimmerRate = (1f / 11f) * (0.85f + arousal * 0.55f + surgeEnergy * 0.60f + wCreative * 0.25f)
+        val shimmerRate = (1f / 11f) * (0.85f + effectiveArousal * 0.55f + surgeEnergy * 0.60f +
+            wCreative * 0.25f) * lerpF(1.0f, 0.45f, zenCalm)
         shimmerPhase = (shimmerPhase + dt * shimmerRate) % 1f
 
-        val filamentRate = 0.22f + focus * 0.35f + wAgentic * 0.45f + wAnalytic * 0.32f +
-            (if (isThinking) 0.40f else 0f) + smoothVoice * 0.28f
+        val filamentRate = (0.22f + focus * 0.35f + wAgentic * 0.45f + wAnalytic * 0.32f +
+            (if (isThinking) 0.16f else 0f) + smoothVoice * 0.28f) * lerpF(1.0f, 0.42f, zenCalm)
         filamentPhase = (filamentPhase + dt * filamentRate) % 1f
 
         // Smooth gentle breathing beacon whenever an app update is available or being installed
@@ -337,16 +355,17 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         val rippleInterval = when {
             isSpeaking && smoothOutput > 0.14f -> 0.95f
             isListening -> 1.65f
-            isThinking || wAgentic > 0.5f -> 1.45f
-            wUrgent > 0.5f -> 1.25f
+            isThinking || wAgentic > 0.5f -> 2.35f
+            wUrgent > 0.5f && zenCalm < 0.5f -> 1.45f
             isUpdatePulseActive -> 2.6f
             else -> 999f
         }
         if (lastAmbientSparkTimer >= rippleInterval) {
             lastAmbientSparkTimer = 0f
+            val baseRippleStrength = if (isThinking && !isListening && !isSpeaking) 0.22f else 0.30f
             spawnRipple(
-                strength = (0.30f + smoothVoice * 0.45f + arousal * 0.20f).coerceAtMost(0.85f),
-                speed = 0.46f + arousal * 0.25f,
+                strength = (baseRippleStrength + smoothVoice * 0.45f + effectiveArousal * 0.18f).coerceAtMost(0.85f),
+                speed = (0.46f + effectiveArousal * 0.25f) * lerpF(1.0f, 0.72f, zenCalm),
                 hueOffset = if (isListening) 0.0f else shimmerPhase * 0.35f
             )
         }
@@ -408,9 +427,10 @@ internal fun DrawScope.renderStarField(
     val cloudRadius = minDim * (0.285f + sim.faceScaleBoost * 0.25f)
 
     // Organic center float modulated by breath, warmth buoyancy, curiosity lean, and front-camera face tracking
-    val floatAmpY = minDim * (0.010f + sim.warmth * 0.005f + sim.arousal * 0.004f)
-    val floatAmpX = minDim * (0.004f + sim.curiosity * 0.006f)
-    val floatY = sin(sim.breathAngle) * floatAmpY - sim.warmth * minDim * 0.008f
+    val floatZenScale = lerpF(1.0f, 0.28f, sim.zenCalm)
+    val floatAmpY = minDim * (0.010f + sim.warmth * 0.005f + sim.arousal * 0.004f) * floatZenScale
+    val floatAmpX = minDim * (0.004f + sim.curiosity * 0.006f) * floatZenScale
+    val floatY = sin(sim.breathAngle) * floatAmpY - sim.warmth * minDim * 0.008f * lerpF(1.0f, 0.45f, sim.zenCalm)
     val floatX = cos(sim.breathAngle * 0.5f + sim.pitchPhase) * floatAmpX
     val faceShiftX = sim.faceOffsetX * size.width * 0.27f
     val faceShiftY = sim.faceOffsetY * size.height * 0.085f
@@ -480,7 +500,7 @@ internal fun DrawScope.renderStarField(
     }
 
     // 2. Soft volumetric iridescent nebula veil (3 drifting translucent wisps, zero hard edge)
-    val nebulaBreath = 1.0f + sin(sim.breathAngle) * (0.045f + sim.warmth * 0.03f) +
+    val nebulaBreath = 1.0f + sin(sim.breathAngle) * (0.045f + sim.warmth * 0.03f) * lerpF(1.0f, 0.35f, sim.zenCalm) +
         sim.smoothOutput * 0.22f - sim.smoothInput * 0.06f + sim.surgeEnergy * 0.08f +
         updatePulse * 0.14f
     val veil1Color = sampleSemanticColor(
@@ -573,9 +593,10 @@ internal fun DrawScope.renderStarField(
     }
 
     // 4. Project all 3D cloud stars through organic multi-octave curl & semantic choreography
-    val curiosityTilt = sin(sim.pitchPhase * 1.7f) * (0.08f + sim.curiosity * 0.16f)
+    val pitchZenScale = lerpF(1.0f, 0.40f, sim.zenCalm)
+    val curiosityTilt = sin(sim.pitchPhase * 1.7f) * (0.08f + sim.curiosity * 0.16f) * pitchZenScale
     val dizzyWobble = if (mood == AvatarMood.DIZZY) sin(sim.flowTime * 4.5f) * 0.26f else 0f
-    val basePitch = sin(sim.pitchPhase) * 0.28f + sim.pitchTilt + curiosityTilt + dizzyWobble
+    val basePitch = sin(sim.pitchPhase) * 0.28f * pitchZenScale + sim.pitchTilt + curiosityTilt + dizzyWobble
     val cosP = cos(basePitch)
     val sinP = sin(basePitch)
 
@@ -598,8 +619,9 @@ internal fun DrawScope.renderStarField(
     val projAlpha = sim.projAlpha
     val drawOrder = sim.drawOrder
 
-    val flowAmt = (1f - sim.orderFactor) * (0.72f + sim.wCreative * 0.45f + sim.curiosity * 0.28f)
-    val swirlStrength = 0.06f + sim.wCreative * 0.14f + sim.curiosity * 0.08f + sim.arousal * 0.06f
+    val driftZenScale = lerpF(1.0f, 0.28f, sim.zenCalm)
+    val flowAmt = (1f - sim.orderFactor) * (0.72f + sim.wCreative * 0.45f + sim.curiosity * 0.28f) * driftZenScale
+    val swirlStrength = (0.06f + sim.wCreative * 0.14f + sim.curiosity * 0.08f + sim.arousal * 0.06f) * driftZenScale
     val buoyantLift = -sim.warmth * 0.07f - sim.wEmpathetic * 0.06f
 
     for (i in 0 until n) {
@@ -622,14 +644,16 @@ internal fun DrawScope.renderStarField(
 
         // Subtle helical disc flattening during planning/analytical focus; soft bloom when warm/speaking
         val discCohesion = (sim.wPlanning * 0.22f + sim.wAnalytic * 0.16f).coerceAtMost(0.30f)
+        val idleBreathAmp = lerpF(0.036f, 0.011f, sim.zenCalm) + sim.warmth * lerpF(0.028f, 0.008f, sim.zenCalm)
+        val urgentJitter = sim.wUrgent * 0.04f * (1f - sim.zenCalm * 0.85f) * sin(sim.flowTime * 5.2f + s.phase)
         val radialPulse = when {
             isSpeaking -> 1.0f + sim.smoothOutput * (0.22f + 0.14f * sin(sim.breathAngle * 2f + s.phase))
             isListening -> 0.90f - sim.smoothInput * 0.08f + sin(sim.breathAngle * 1.5f + s.phase) * 0.025f
-            else -> 1.0f + sin(sim.breathAngle + s.phase * 0.5f) * (0.042f + sim.warmth * 0.032f)
+            else -> 1.0f + sin(sim.breathAngle + s.phase * 0.5f) * idleBreathAmp
         } + sim.surgeEnergy * 0.08f * (0.5f + s.shellRadius) +
             updatePulse * 0.09f * (0.65f + s.shellRadius * 0.5f) +
             shakeBoost * sin(sim.breathAngle * 6f + s.phase) +
-            sim.wUrgent * 0.04f * sin(sim.flowTime * 5.2f + s.phase)
+            urgentJitter
 
         val r = s.shellRadius * radialPulse
         val lx = (s.bx + driftX) * r
@@ -666,10 +690,11 @@ internal fun DrawScope.renderStarField(
         projZ[i] = rz
 
         val depthAlpha = ((rz + 1.55f) / 2.45f).coerceIn(0.24f, 1.0f)
-        // Asymmetric harmonic twinkle so stars shimmer organically instead of marching in lockstep
+        // Asymmetric harmonic twinkle so stars shimmer organically without rapid pulsing in zen mode
         val twWave = sin(sim.breathAngle * s.twinkleSpeed + s.phase) * 0.72f +
             sin(sim.flowTime * (s.twinkleSpeed * 1.6f) + s.phase * 1.7f) * 0.28f
-        val twinkle = (0.70f + 0.30f * twWave).coerceIn(0.32f, 1.0f)
+        val twAmp = lerpF(0.30f, 0.14f, sim.zenCalm)
+        val twinkle = ((1f - twAmp) + twAmp * twWave).coerceIn(0.32f, 1.0f)
         val tierFade = when (s.tier) {
             0 -> 1.0f
             1 -> 0.93f
@@ -813,10 +838,12 @@ internal fun DrawScope.renderStarField(
             )
         }
 
-        // Tapered 4-point celestial star gleam on hero stars (muted shine so doubled stars stay soft)
+        // Tapered 4-point celestial star gleam on hero stars (muted shine and smooth non-bouncy flare)
         if (s.isHero && sz > -0.45f) {
-            val twinkleFlare = 0.80f + 0.30f * abs(sin(sim.breathAngle * s.twinkleSpeed + s.phase))
-            val rayLen = coreR * (2.35f + sim.smoothVoice * 1.45f + sim.arousal * 0.38f + sim.surgeEnergy * 0.65f) * twinkleFlare
+            val flareWave = 0.5f + 0.5f * sin(sim.breathAngle * s.twinkleSpeed + s.phase)
+            val flareAmp = lerpF(0.28f, 0.09f, sim.zenCalm)
+            val twinkleFlare = (1f - flareAmp * 0.5f) + flareAmp * flareWave
+            val rayLen = coreR * (2.35f + sim.smoothVoice * 1.45f + sim.arousal * 0.38f * (1f - sim.zenCalm * 0.65f) + sim.surgeEnergy * 0.65f) * twinkleFlare
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,

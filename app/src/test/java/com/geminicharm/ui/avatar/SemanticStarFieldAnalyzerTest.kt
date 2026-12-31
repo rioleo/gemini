@@ -155,4 +155,56 @@ class SemanticStarFieldAnalyzerTest {
         assertTrue("Angle delta in 16ms should be small and continuous, got $delta", delta < 0.2f)
         assertTrue("Turn sequence bump should activate a ripple", sim.ripples.any { it.active })
     }
+
+    @Test
+    fun idleAndThinkingStatesAreSignificantlyCalmerThanActiveSpeaking() {
+        val calmSim = StarFieldSimState(AvatarForm.STARLIGHT_ORB)
+        val thinkingSim = StarFieldSimState(AvatarForm.STARLIGHT_ORB)
+        val speakingSim = StarFieldSimState(AvatarForm.STARLIGHT_ORB)
+
+        val idleCtx = StarFieldContext(valence = 0.2f, arousal = 0.45f, topic = ConversationTopic.CREATIVE_POETIC)
+        val activeCtx = StarFieldContext(valence = 0.4f, arousal = 0.65f, topic = ConversationTopic.CREATIVE_POETIC)
+
+        repeat(180) {
+            calmSim.step(
+                dtRaw = 1f / 60f,
+                mood = AvatarMood.CALM,
+                liveState = LiveConnectionState.DISCONNECTED,
+                inputLevel = 0f,
+                outputLevel = 0f,
+                motion = MotionState(),
+                context = idleCtx
+            )
+            thinkingSim.step(
+                dtRaw = 1f / 60f,
+                mood = AvatarMood.THINKING,
+                liveState = LiveConnectionState.CONNECTED,
+                inputLevel = 0f,
+                outputLevel = 0f,
+                motion = MotionState(),
+                context = idleCtx
+            )
+            speakingSim.step(
+                dtRaw = 1f / 60f,
+                mood = AvatarMood.SPEAKING,
+                liveState = LiveConnectionState.CONNECTED,
+                inputLevel = 0f,
+                outputLevel = 0.5f,
+                motion = MotionState(),
+                context = activeCtx
+            )
+        }
+
+        assertTrue("Expected idle zenCalm > 0.9, got ${calmSim.zenCalm}", calmSim.zenCalm > 0.9f)
+        assertTrue("Expected thinking zenCalm > 0.45, got ${thinkingSim.zenCalm}", thinkingSim.zenCalm > 0.45f)
+        assertTrue("Expected speaking zenCalm < 0.1, got ${speakingSim.zenCalm}", speakingSim.zenCalm < 0.1f)
+        assertTrue(
+            "Expected calm idle breathAngle (${calmSim.breathAngle}) < speaking (${speakingSim.breathAngle})",
+            calmSim.flowTime < speakingSim.flowTime * 0.4f
+        )
+        assertTrue(
+            "Expected thinking flowTime (${thinkingSim.flowTime}) < speaking (${speakingSim.flowTime})",
+            thinkingSim.flowTime < speakingSim.flowTime * 0.75f
+        )
+    }
 }
