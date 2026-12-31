@@ -393,6 +393,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        ensureFallbackTts()
         updateVisualState { it }
         viewModelScope.launch {
             var lastRunningCount = 0
@@ -1115,7 +1116,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val cfg = state.config
         if (!manualTest) {
-            if (state.isLockedByBiometric || cfg.antigravityBridgeToken.isBlank()) return
+            if (state.isLockedByBiometric || state.isBridgeBusy || cfg.antigravityBridgeToken.isBlank()) return
         }
         if (!isUpdateCheckRunning.compareAndSet(false, true)) return
         try {
@@ -1392,13 +1393,23 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         return _uiState.value.messages.lastOrNull { it.isUser }?.text?.trim().orEmpty()
     }
 
-    private fun buildRecentConversationContext(): String {
-        return _uiState.value.messages
-            .takeLast(6)
-            .joinToString("\n") { m ->
-                val who = if (m.isUser) "User" else _uiState.value.persona.name
-                "$who: ${m.text}"
+    private fun buildRecentConversationContext(currentUserMessage: String = ""): String {
+        val normCurrent = currentUserMessage.trim().lowercase()
+        val meaningful = _uiState.value.messages
+            .filter { m -> m.toolBadge != "Agent Action" && m.text.isNotBlank() }
+            .let { list ->
+                if (normCurrent.isNotBlank() && list.lastOrNull()?.isUser == true &&
+                    list.last().text.trim().lowercase() == normCurrent
+                ) {
+                    list.dropLast(1)
+                } else list
             }
+            .takeLast(3)
+        return meaningful.joinToString("\n") { m ->
+            val who = if (m.isUser) "U" else "L"
+            val body = m.text.trim().let { if (it.length > 220) it.take(219) + "…" else it }
+            "$who: $body"
+        }
     }
 
     private fun deliverAntigravityResponseToLuna(
@@ -1408,6 +1419,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         apkUpdated: Boolean
     ) {
         val summary = replyText.ifBlank { "Remote Antigravity finished the task." }
+        val spokenText = if (apkUpdated) {
+            "$summary A new Luna update is ready to install."
+        } else {
+            summary
+        }
         hapticTick(strong = true)
         appendMessage(
             ChatMessage(
@@ -1416,7 +1432,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 toolBadge = if (selfModify) "Antigravity Self-Upgrade" else "Antigravity Host"
             )
         )
-        // Always surface Antigravity's full response on Luna's live transcript HUD immediately
+        // Surface Antigravity's full response on Luna's live transcript HUD immediately
         updateVisualState(bumpTurn = true) {
             it.copy(
                 liveCaption = summary,
@@ -1426,42 +1442,28 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        val relayPrompt = buildString {
-            append("[REMOTE ANTIGRAVITY RESULT — SPEAK THIS TO THE USER NOW]\n")
-            append("Antigravity finished the delegated request ('$goal') and returned:\n")
-            append(summary)
-            if (apkUpdated) {
-                append("\nAlso let the user know a new self-update APK is ready to install.")
-            }
-            append("\nRelay Antigravity's answer directly to the user out loud right now.")
+        // Fast-path: if Gemini Live is NOT already connected, speak immediately via pre-warmed
+        // on-device TTS (0ms WebSocket reconnect wait, 0 extra Gemini Live tokens burned!).
+        val liveState = _uiState.value.liveState
+        if (liveState != LiveConnectionState.CONNECTED) {
+            pendingRelayAnnouncement = null
+            speakFallbackTts(spokenText)
+            return
         }
 
+        // When Gemini Live IS already connected, send a lean relay turn so Luna speaks in her
+        // Live voice — with a snappy 2.6s failsafe (down from 6.5s) to on-device TTS.
+        val relayPrompt = "[ANTIGRAVITY RESULT] Speak directly to user: $spokenText"
         val beforeRelayAudioMs = lastAudioOutputTimestampMs
-        when (_uiState.value.liveState) {
-            LiveConnectionState.CONNECTED -> {
-                audioEngine.startPlayback()
-                liveClient.sendTextTurn(relayPrompt)
-            }
-            LiveConnectionState.CONNECTING -> {
-                pendingRelayAnnouncement = relayPrompt
-            }
-            LiveConnectionState.DISCONNECTED, LiveConnectionState.ERROR -> {
-                pendingRelayAnnouncement = relayPrompt
-                if (_uiState.value.config.apiKey.isNotBlank() && !_uiState.value.isLockedByBiometric) {
-                    startLiveSession()
-                }
-            }
-        }
+        audioEngine.startPlayback()
+        liveClient.sendTextTurn(relayPrompt)
 
-        // Guaranteed speech failsafe: if Gemini Live doesn't emit voice audio within 6.5s
-        // (e.g., manual-VAD session idle, reconnect failure, or API error), speak via native TTS.
         viewModelScope.launch {
-            delay(6500L)
+            delay(2600L)
             val liveSpoke = lastAudioOutputTimestampMs > beforeRelayAudioMs || _uiState.value.isModelSpeaking
             if (!liveSpoke) {
-                Log.d("CharmViewModel", "Gemini Live did not voice Antigravity reply within 6.5s; using on-device TTS fallback")
-                pendingRelayAnnouncement = null
-                speakFallbackTts(summary)
+                Log.d("CharmViewModel", "Gemini Live did not voice Antigravity reply within 2.6s; using on-device TTS fallback")
+                speakFallbackTts(spokenText)
             }
         }
     }
@@ -1486,7 +1488,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         // Gate all media attachments strictly on explicit audio/photo/video/seeing/hearing intent so we
         // never waste tokens or bandwidth on plain text/calendar/coding requests.
         val verbatimUser = captureVerbatimUserMessage()
-        val recentCtx = buildRecentConversationContext()
+        val recentCtx = buildRecentConversationContext(verbatimUser)
         val isVisionOpen = _uiState.value.cameraVisionEnabled
         val mediaPlan = LunaMediaIntentGate.resolve(
             userMessage = verbatimUser,

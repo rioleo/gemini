@@ -17,9 +17,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPOutputStream
 
 /**
  * Optional multimodal media attachments forwarded from Gemini Luna to Antigravity:
@@ -69,7 +71,9 @@ data class RemoteTaskResult(
     val done: Boolean,
     val runState: String,
     val reply: String,
-    val apkUpdated: Boolean
+    val apkUpdated: Boolean,
+    val stepCount: Int = 0,
+    val progress: String = ""
 )
 
 /**
@@ -82,41 +86,66 @@ data class RemoteTaskResult(
 class AntigravityBridgeClient(private val context: Context) {
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    private val healthHttp = http.newBuilder()
+    private val longPollHttp = http.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .build()
+
+    private val healthHttp = http.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
         .build()
 
     private val downloadHttp = http.newBuilder()
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
     @Volatile
     private var cachedInstalledApkSha256: String? = null
+    @Volatile
+    private var lastWorkingBaseUrl: String? = null
+    @Volatile
+    private var lastWorkingBaseUrlAtMs: Long = 0L
 
     private fun normalizeBaseUrl(raw: String): String =
         raw.trim().trimEnd('/')
 
     /**
-     * Returns candidate base URLs in priority order:
-     * 1. The user's configured URL (e.g. Tailscale HTTPS `https://<host>.ts.net`)
-     * 2. Automatic USB `adb reverse` loopback fallback (`http://127.0.0.1:8787`) so Luna
-     *    works seamlessly out of the box both wirelessly via Tailscale AND when plugged in via USB.
+     * Returns candidate base URLs in priority order, promoting the last recently working
+     * transport (Tailscale HTTPS vs USB loopback) to avoid multi-second failover timeouts.
      */
     private fun candidateBaseUrls(raw: String): List<String> {
         val primary = normalizeBaseUrl(raw)
         val usbFallback = "http://127.0.0.1:8787"
-        return when {
+        val baseList = when {
             primary.isBlank() -> listOf(usbFallback)
             primary.startsWith("http://127.0.0.1") || primary.startsWith("http://localhost") -> listOf(primary)
             else -> listOf(primary, usbFallback)
         }
+        val preferred = lastWorkingBaseUrl
+        val fresh = preferred != null && (System.currentTimeMillis() - lastWorkingBaseUrlAtMs) < 90_000L
+        return if (fresh && preferred in baseList && baseList.first() != preferred) {
+            listOf(preferred!!) + baseList.filterNot { it == preferred }
+        } else {
+            baseList
+        }
+    }
+
+    private fun markWorkingBaseUrl(url: String) {
+        lastWorkingBaseUrl = url
+        lastWorkingBaseUrlAtMs = System.currentTimeMillis()
+    }
+
+    private fun gzipBytes(raw: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream(raw.size / 2)
+        GZIPOutputStream(baos).use { gz -> gz.write(raw) }
+        return baos.toByteArray()
     }
 
     private fun isTailscaleUrl(url: String): Boolean =
@@ -165,7 +194,10 @@ class AntigravityBridgeClient(private val context: Context) {
                 lastError = err.message?.take(100) ?: "Connection failed"
                 null
             }
-            if (result != null) return@withContext result
+            if (result != null) {
+                markWorkingBaseUrl(base)
+                return@withContext result
+            }
         }
         BridgeHealth(false, false, false, lastError)
     }
@@ -211,13 +243,20 @@ class AntigravityBridgeClient(private val context: Context) {
                     }
                 }
 
+            val rawJsonBytes = body.toString().toByteArray(Charsets.UTF_8)
+            val useGzip = rawJsonBytes.size > 4096
+            val wireBytes = if (useGzip) gzipBytes(rawJsonBytes) else rawJsonBytes
+
             var lastErr: Throwable? = null
             for (base in candidateBaseUrls(baseUrl)) {
                 val attempt = runCatching {
                     val req = Request.Builder()
                         .url("$base/delegate")
                         .header("Authorization", "Bearer ${token.trim()}")
-                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .apply {
+                            if (useGzip) header("Content-Encoding", "gzip")
+                        }
+                        .post(wireBytes.toRequestBody("application/json".toMediaType()))
                         .build()
 
                     http.newCall(req).execute().use { resp ->
@@ -225,6 +264,7 @@ class AntigravityBridgeClient(private val context: Context) {
                         if (!resp.isSuccessful) error("Bridge HTTP ${resp.code}: ${raw.take(140)}")
                         val id = JSONObject(raw).optString("taskId")
                         if (id.isBlank()) error("Bridge returned no taskId")
+                        markWorkingBaseUrl(base)
                         id
                     }
                 }
@@ -238,28 +278,35 @@ class AntigravityBridgeClient(private val context: Context) {
     suspend fun getTaskStatus(
         baseUrl: String,
         token: String,
-        taskId: String
+        taskId: String,
+        waitSeconds: Int = 0,
+        sinceStep: Int = -1
     ): Result<RemoteTaskResult> = withContext(Dispatchers.IO) {
         runCatching {
+            val query = if (waitSeconds > 0) "?wait=$waitSeconds&since_step=$sinceStep" else ""
+            val client = if (waitSeconds > 0) longPollHttp else http
             var lastErr: Throwable? = null
             for (base in candidateBaseUrls(baseUrl)) {
                 val attempt = runCatching {
                     val req = Request.Builder()
-                        .url("$base/tasks/$taskId")
+                        .url("$base/tasks/$taskId$query")
                         .header("Authorization", "Bearer ${token.trim()}")
                         .get()
                         .build()
 
-                    http.newCall(req).execute().use { resp ->
+                    client.newCall(req).execute().use { resp ->
                         val raw = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) error("Bridge HTTP ${resp.code}")
                         val json = JSONObject(raw)
+                        markWorkingBaseUrl(base)
                         RemoteTaskResult(
                             taskId = taskId,
                             done = json.optBoolean("done", false),
                             runState = json.optString("runState", "RUN_STATE_RUNNING"),
                             reply = json.optString("reply", ""),
-                            apkUpdated = json.optBoolean("apkUpdated", false)
+                            apkUpdated = json.optBoolean("apkUpdated", false),
+                            stepCount = json.optInt("stepCount", 0),
+                            progress = json.optString("progress", "")
                         )
                     }
                 }
@@ -279,24 +326,40 @@ class AntigravityBridgeClient(private val context: Context) {
     ): Result<RemoteTaskResult> = withContext(Dispatchers.IO) {
         runCatching {
             val deadline = System.currentTimeMillis() + maxWaitSeconds * 1000L
-            // Initial brief pause so Antigravity transitions into RUN_STATE_RUNNING
-            delay(2500L)
             var consecutiveErrors = 0
+            var lastStepCount = -1
             while (System.currentTimeMillis() < deadline) {
-                val res = getTaskStatus(baseUrl, token, taskId)
+                val remainingSec = ((deadline - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(1)
+                val waitSec = minOf(22, remainingSec)
+                val res = getTaskStatus(
+                    baseUrl = baseUrl,
+                    token = token,
+                    taskId = taskId,
+                    waitSeconds = waitSec,
+                    sinceStep = lastStepCount
+                )
                 if (res.isSuccess) {
                     consecutiveErrors = 0
                     val st = res.getOrThrow()
                     if (st.done) return@runCatching st
-                    onTick("Antigravity working (${st.runState.removePrefix("RUN_STATE_").lowercase()})...")
-                    delay(3000L)
+                    if (st.stepCount > lastStepCount) {
+                        lastStepCount = st.stepCount
+                    }
+                    val statusLabel = if (st.progress.isNotBlank()) {
+                        "Antigravity: ${st.progress}..."
+                    } else {
+                        "Antigravity working (${st.runState.removePrefix("RUN_STATE_").lowercase()})..."
+                    }
+                    onTick(statusLabel)
+                    // Brief pause only if the server returned immediately (e.g. legacy bridge without long-poll)
+                    delay(150L)
                 } else {
                     consecutiveErrors++
                     if (consecutiveErrors >= 30) {
                         throw (res.exceptionOrNull() ?: IllegalStateException("Lost connection to Antigravity Bridge"))
                     }
                     onTick("Reconnecting to Antigravity ($consecutiveErrors)...")
-                    delay(4000L)
+                    delay(2000L)
                 }
             }
             error("Antigravity task still running remotely (id=$taskId). Check your desktop Antigravity app.")
