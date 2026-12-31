@@ -1,111 +1,112 @@
 # Gemini Luna
 
-**An open-source, pocket OLED AI companion for Android**—inspired by hardware AI pendants like Meta's Muse Charm—powered by the **Gemini Live API** (`BidiGenerateContent`) and a private, low-latency **Remote Antigravity Host Bridge** over Tailscale.
+**A pocket AI companion for Android that sees, hears, remembers, and improves itself.**
 
-No custom hardware and no root required: turn any Android phone (especially a compact foldable cover screen) into a calm, distraction-free, voice-first companion with a face-following 3D star cloud, live vision, sandboxed personal mini-apps, full multimodal delegation to your desktop Antigravity agent, and **real-time push OTA self-upgrades**.
+Inspired by dedicated AI hardware like Meta's Muse Charm, Gemini Luna turns any Android phone (especially a foldable's cover screen) into a calm, voice-first companion—no special hardware and no root required.
 
----
-
-## Why I Built This
-
-I wanted to explore what a dedicated pocket AI companion feels like **without** waiting for bespoke hardware or locking myself into a closed ecosystem—and without creating another cutesy, sycophantic chatbot.
-
-Three ideas drove the design:
-
-1. **Tactile, Living Presence Over App Clutter:** Instead of a chat feed or cartoon mascot, Luna lives on pure OLED black as an ethereal 3D cloud of 168 iridescent stars that subtly glides and tilts toward your face via on-device ML Kit tracking, shifts its color/cohesion with conversation sentiment, and displays a sleek dual live transcript HUD. Strict **Hold-to-Talk (PTT)** ensures the microphone is off unless you're pressing it, with a single-tap volume slider and hardware volume keys wired cleanly to `STREAM_MUSIC` (including true `0%` mute).
-2. **Realist Agency, Not Premature Answers:** Most voice assistants check one narrow source (like an empty calendar) and give up. Luna cross-checks live context across Calendar, Notifications, Tasks, Gmail, and Drive—and escalates deeper tasks to your desktop **Antigravity** instance without ever truncating your request.
-3. **A Thin Pocket Client Backed by a Self-Evolving Desktop Agent:** Rather than bloating an Android app with brittle per-service integrations, Luna pairs with a zero-dependency **Antigravity Host Bridge** over private **Tailscale Serve HTTPS**. From anywhere on Wi-Fi or 5G, you can ask Luna to handle desktop/MCP/Workspace tasks, identify a song playing in the room, analyze a photo or short video clip, or tell her to redesign her own visuals/behavior—triggering Antigravity to edit this repo, run `./gradlew assembleDebug`, and **push** an instant OTA update notification back to your phone.
+Instead of a cluttered chat feed or a sycophantic assistant that gives up after checking one app, Luna pairs a fast on-device companion with your desktop **Antigravity** agent over a private connection.
 
 ---
 
-## Architecture
+## What It's Like to Use
+
+### 1. A Quiet Presence That Stays Out of Your Way
+Open Luna—or wake it from any screen with your phone's Side key—and you see a living cloud of blue and iridescent stars floating on a deep midnight-blue sky.
+- As you move left or right, the star cluster subtly drifts and tilts to meet your gaze.
+- The microphone stays **off** unless you're physically holding Push-to-Talk, so it never listens accidentally or interrupts itself.
+- Luna is candid and direct—no filler, no flattery.
+
+### 2. Real Answers, Not Shallow Shrugs
+> *"Is anything happening on Thursday?"*
+
+Most assistants glance at an empty calendar and say you're free. Luna cross-checks your calendar, recent notifications, Gmail, Google Drive, and your multi-year conversation history—and escalates to your desktop Antigravity agent whenever deeper digging is needed.
+
+### 3. Point, Listen, and Ask About the World Around You
+- **Live camera:** Double-tap to show Luna what's in front of you (*"Can you tell me what I'm making?"*) for an immediate answer—no awkward waiting or wrong guesses.
+- **Songs and room audio:** Hear a track in a cafe and ask *"What's this song?"* Luna pauses, records a clean clip of the room audio, and sends the actual recording (not just a transcript) to Antigravity to identify.
+- **Smart restraint:** For everyday questions about your schedule, email, or code, Luna skips sending photos, audio, or video so responses stay fast and lightweight.
+
+### 4. Remembers You Across Months and Years
+> *"Remember that ramen spot in Shibuya we talked about last fall?"*
+
+Luna maintains a private long-term memory vault on your computer—shared across every conversation and thread, and synced to your phone for offline access. It remembers your preferences, family, ongoing projects, and dated past conversations without starting from scratch every time you open the app.
+
+### 5. Builds Mini-Apps on the Fly
+> *"Make me an app for my kids that plays a matching song whenever it sees a Karuta card on camera."*
+
+Need a hyper-personal tool that doesn't exist on the Play Store? Describe it out loud and Luna generates a sandboxed mini-app and opens it right on your phone.
+
+### 6. Redesigns and Upgrades Itself by Voice
+> *"Make the stars more blue, switch the background to dark blue, and pulse gently when an update is ready."*
+
+Because Luna connects securely to Antigravity on your computer, you can literally ask Luna to change how she looks or behaves. Antigravity edits the app's code, rebuilds it, and pushes an instant notification back to your phone—just tap **Update Ready** to install.
+
+---
+
+## How It Works
 
 ```mermaid
 flowchart LR
-    Phone["Gemini Luna (Android / Jetpack Compose)"]
-    Live["Gemini Live API (BidiGenerateContent)"]
-    Local["On-Device Primitives\n(ML Kit Face Parallax, CameraX Photo/Video,\nPTT Audio + Ambient WAV, Mini-Apps, Accessibility UI)"]
-    TS["Private Tailscale Serve HTTPS\n(or USB adb reverse)"]
-    Bridge["Antigravity Host Bridge\n(HTTP/1.1 Keep-Alive, Gzip, Long-Poll,\nSSE Push /events, Smart Model Tiering)"]
-    AGY["Desktop Antigravity Agent\n(MCP Plugins, Workspace, Browser,\nMultimodal read_file, Gradle OTA Builds)"]
+    You["You (Voice, Camera, Room Audio)"]
+    Luna["Gemini Luna on Android\nInstant voice, live vision, mini-apps"]
+    Host["Your Computer (Antigravity)\nDeep research, long-term memory,\nmusic/photo/video analysis & self-upgrades"]
 
-    Phone <-->|"16kHz PCM / 24kHz Voice + 1 FPS Vision"| Live
-    Phone <--> Local
-    Phone <-->|"Bearer Token + HTTPS (Gzip + Long-Poll)"| TS
-    TS <--> Bridge
-    Bridge <-->|"ConversationService HTTP+JSON"| AGY
-    Bridge -.->|"SSE Push (event: apk_update) -> /apk/latest"| Phone
+    You <--> Luna
+    Luna <-->|"Private link (Tailscale or USB)"| Host
+    Host -.->|"Instant push updates"| Luna
 ```
 
----
-
-## Key Capabilities
-
-- **Living 120Hz OLED Star Cloud & Dual Transcript HUD:** A depth-sorted 3D cloud of 168 tapered 4-point celestial stars ([StarFieldEngine.kt](app/src/main/java/com/geminicharm/ui/avatar/StarFieldEngine.kt), [SemanticStarFieldAnalyzer.kt](app/src/main/java/com/geminicharm/ui/avatar/SemanticStarFieldAnalyzer.kt)) that reacts dynamically to conversation topic, sentiment, voice amplitude, device tilt, touch bursts, and live speaker/Luna transcripts ([LiveTranscriptVisualizer.kt](app/src/main/java/com/geminicharm/ui/avatar/LiveTranscriptVisualizer.kt)).
-- **On-Device Front-Camera Face Tracking:** Bundled ML Kit Face Detection ([LunaFaceGazeTracker.kt](app/src/main/java/com/geminicharm/ui/vision/LunaFaceGazeTracker.kt)) smoothly shifts and tilts the star cluster left/right/up/down toward your face at ~8 FPS—100% on-device, automatically pausing whenever live vision or photo/video capture needs the camera, with a one-tap Settings toggle.
-- **Strict Hold-to-Talk Voice & Clean Media Volume:** Manual `activityStart`/`activityEnd` signaling (`automaticActivityDetection.disabled = true`) using raw `MIC` input (preserving ambient music/songs for identification), hardware AEC + speaker echo gating, and `STREAM_MUSIC` routing (default 25%, true `0%` mute, synced with hardware volume keys).
-- **Token-Efficient, Untruncated Multimodal Antigravity Relay:**
-  - **Explicit-Intent Media Gating ([LunaMediaIntentGate.kt](app/src/main/java/com/geminicharm/agent/LunaMediaIntentGate.kt)):** Plain text, calendar, email, and coding tasks send **zero** media bytes or multimodal tokens. Audio (`.wav` + optional clean ambient song capture), photos (`.jpg`), and short video clips (`.mp4` via CameraX `VideoCapture` / rolling frames in [LunaCameraCapture.kt](app/src/main/java/com/geminicharm/ui/vision/LunaCameraCapture.kt)) attach only when you explicitly mention hearing/music/songs, seeing/photos, or video/motion.
-  - **Low-Latency Roundtrip Optimization ([luna_antigravity_bridge.py](bridge/luna_antigravity_bridge.py), [AntigravityBridgeClient.kt](app/src/main/java/com/geminicharm/agent/AntigravityBridgeClient.kt)):** Server-side long-polling (`GET /tasks/<id>?wait=22`), HTTP/1.1 keep-alive, transparent gzip upload compression, preferred-transport caching (Tailscale HTTPS ↔ USB loopback), incremental transcript caching with live progress hints, smart model-tier routing (`flash_lite` / `flash` / `pro`), and instant on-device TTS voicing when Gemini Live is idle.
-- **Real-Time SSE Push OTA Self-Updates:** Instead of polling `/health`, Luna holds a single lightweight authenticated **Server-Sent Events (`GET /events`)** stream while foregrounded. When Antigravity finishes building a new APK, the host bridge debounces the write, hashes SHA-256, and immediately pushes `event: apk_update`—triggering automatic download and Android's 1-tap PackageInstaller prompt (reusing locally cached APKs without re-downloading if you miss a prompt).
-- **Durable Multi-Year Cross-Thread Memory ([luna_memory_store.py](bridge/luna_memory_store.py)):** Zero-dependency SQLite + FTS5 (Porter stemming) memory vault stored privately in `~/.gemini/luna_memory/` (`0700` dir, `0600` DB, with a human-readable `MEMORY.md` mirror). Persists core facts, preferences, people, projects, and dated conversation episodes across months and years, automatically injects compact recalled memories into every spawned Antigravity conversation and Luna's Gemini Live prompt, syncs offline to Android, and lets Luna search history on demand via `recall_long_term_memory`.
-- **1-Tap Google OAuth & Sandboxed Mini-Apps:** Native Play Services Identity authorization with RFC 8252 PKCE fallback ([GoogleOAuthManager.kt](app/src/main/java/com/geminicharm/context/GoogleOAuthManager.kt)) for Gmail & Drive, plus hyper-personal sandboxed HTML/CSS/JS Mini-Apps (including **Karuta Song Camera** in [BuiltInMiniApps.kt](app/src/main/java/com/geminicharm/miniapps/BuiltInMiniApps.kt) with an offline synthesizer in [LunaMelodyPlayer.kt](app/src/main/java/com/geminicharm/miniapps/LunaMelodyPlayer.kt)).
-- **Side-Key Wake & Autonomous Local Orchestrator:** Android `VoiceInteractionService` ([CharmVoiceInteractionService.kt](app/src/main/java/com/geminicharm/assist/CharmVoiceInteractionService.kt)), multi-step ReAct orchestrator ([LunaOrchestrator.kt](app/src/main/java/com/geminicharm/agent/LunaOrchestrator.kt)), and opt-in Accessibility UI agent ([LunaAccessibilityAgent.kt](app/src/main/java/com/geminicharm/agent/LunaAccessibilityAgent.kt)).
+- **On your phone:** Fast live conversation, live camera understanding, face-following star cluster, and mini-apps.
+- **On your computer:** Heavy lifting across your tools and files, multi-year memory, and automatic app self-upgrades pushed straight back to your phone.
 
 ---
 
-## Security & Privacy Design
+## Getting Started
 
-- **Hardware-Backed Encryption at Rest:** Gemini API keys, Google OAuth tokens, and Antigravity Bridge tokens are encrypted with `AndroidKeyStore` AES-256-GCM ([SecretKeyCipher.kt](app/src/main/java/com/geminicharm/data/SecretKeyCipher.kt)) with `android:allowBackup="false"`.
-- **100% On-Device Face Tracking:** ML Kit face tracking runs locally in memory; frames are never written to disk or sent over the network.
-- **Authenticated Private Host Bridge:** Binds strictly to `127.0.0.1:8787`, uses a 256-bit Bearer token stored at `~/.gemini/luna_bridge_token` (`0600`) verified in constant time (`hmac.compare_digest`), validates conversation IDs against path traversal, stages delegated media in a gitignored `0700` `.luna_media/` directory auto-pruned after 24 hours, and enforces HTTPS for all non-loopback hosts via [network_security_config.xml](app/src/main/res/xml/network_security_config.xml).
-- **Sandboxed Mini-App Runtime & Safety Guardrails:** Generated Mini-Apps run under a strict `default-src 'none'` CSP with `allowFileAccess = false`, `allowContentAccess = false`, blocked external navigation, static code auditing ([LunaSafetyGuard.kt](app/src/main/java/com/geminicharm/safety/LunaSafetyGuard.kt)), and zero API key exposure to JavaScript.
-- **OS-Level Guardrails:** Cryptographic one-time `SecureRandom` nonce (`CharmWakeToken`) verifies Side-Key wake intents; `LunaAccessibilityAgent` refuses to read `isPassword` fields; destructive system intents (`wipe`, `uninstall`, `factory_reset`) are hard-blocked; Keyguard dismissal is enforced before opening Settings or History over the lock screen.
+### 1. Install Luna on Your Android Phone
 
----
-
-## Quick Start
-
-### 1. Build & Install the Android App
-
-Requirements: **JDK 17** and **Android SDK (API 35/36)**.
+You'll need **JDK 17** and the **Android SDK** on your computer.
 
 ```bash
 git clone https://github.com/rioleo/gemini-luna.git
 cd gemini-luna
 
-# Point Gradle to your local Android SDK (gitignored)
+# Point Gradle to your Android SDK
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties
 
-# Build, run unit tests, and install on a USB-connected Android device
-./gradlew assembleDebug testDebugUnitTest
+# Build and install over USB
+./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-*(Optional)* Bind Gemini Luna as your Side-Key Digital Assistant:
+Open **Settings** (top-right icon) in Luna to add your Gemini API key and connect your Google Account.
+
+*(Optional)* Wake Luna from anywhere with your phone's Side key:
 ```bash
 adb shell cmd role add-role-holder --user 0 android.app.role.ASSISTANT com.geminicharm
 ```
 
-Open **Gemini Luna → Settings → Advanced** to paste your Gemini API key (or set `GEMINI_API_KEY=...` in gitignored `local.properties` before building).
+### 2. Connect Your Computer (Antigravity Bridge)
 
-### 2. Start the Remote Antigravity Bridge (USB + Private Tailscale HTTPS)
-
-From a terminal inside **Antigravity** (where `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set):
+From a terminal inside **Antigravity**:
 
 ```bash
 ./bridge/start_bridge.sh 8787
 ```
 
-What this automates out of the box:
-1. Auto-generates a 256-bit Bearer token in `~/.gemini/luna_bridge_token` (`0600`).
-2. Sets up `adb reverse tcp:8787 tcp:8787` whenever your phone is plugged in via USB.
-3. If **Tailscale** is installed (`brew install tailscale` or Tailscale.app), starts userspace `tailscaled`, enables private **Tailscale Serve HTTPS** (`https://<host>.<tailnet>.ts.net`), and automatically provisions both the HTTPS URL and Bearer token directly into Gemini Luna over USB.
+This automatically generates a private pairing token, bridges USB when plugged in, and—if [Tailscale](https://tailscale.com/) is installed—sets up a private HTTPS link and pairs your phone automatically. Once paired, unplug USB and Luna stays connected over Wi-Fi or 5G.
 
-Once paired, unplug USB—Luna automatically connects over private Tailscale HTTPS anywhere on Wi-Fi or 5G, receives instant **SSE push OTA updates** whenever a new APK is built, and transparently falls back to `127.0.0.1:8787` when plugged into USB.
+---
+
+## Privacy & Guardrails
+
+- **Push-to-Talk only:** The microphone is physically off until you hold to speak.
+- **Face tracking stays on your phone:** The front camera never saves or uploads frames; you can toggle it off anytime in Settings or by voice.
+- **Private by default:** Your API keys and tokens stay encrypted on your device, your long-term memory lives privately on your own computer, and the computer bridge requires your personal token over a private connection.
+- **Sandboxed mini-apps & built-in safety:** Generated mini-apps run isolated from your keys and personal data, and destructive device actions are hard-blocked.
 
 ---
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
