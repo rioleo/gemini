@@ -24,6 +24,14 @@ import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
+data class GoogleTokenVerification(
+    val ok: Boolean,
+    val httpCode: Int = 0,
+    val detail: String = "",
+    val isMissingScopeOrExpired: Boolean = false,
+    val isApiDisabled: Boolean = false
+)
+
 data class GoogleOAuthTokens(
     val accessToken: String = "",
     val refreshToken: String = "",
@@ -136,20 +144,68 @@ class GoogleOAuthManager(private val context: Context) {
 
     /**
      * Directly verifies that an access token is currently accepted by Google's Gmail API
-     * (catches expired, revoked, or missing-scope tokens without passing tokens in URLs).
+     * and returns exact HTTP/error diagnostics (distinguishing expired/stale Play Services tokens,
+     * unchecked granular scope boxes, and disabled GCP APIs).
      */
-    suspend fun verifyGmailAccessToken(accessToken: String): Boolean = withContext(Dispatchers.IO) {
-        val tok = accessToken.trim()
-        if (tok.isBlank()) return@withContext false
-        runCatching {
-            val req = Request.Builder()
-                .url("https://gmail.googleapis.com/gmail/v1/users/me/profile")
-                .header("Authorization", "Bearer $tok")
-                .get()
-                .build()
-            http.newCall(req).execute().use { resp -> resp.isSuccessful }
-        }.getOrDefault(false)
-    }
+    suspend fun verifyGmailAccessTokenDetailed(accessToken: String): GoogleTokenVerification =
+        withContext(Dispatchers.IO) {
+            val tok = accessToken.trim()
+            if (tok.isBlank()) {
+                return@withContext GoogleTokenVerification(
+                    ok = false,
+                    httpCode = 0,
+                    detail = "Empty access token",
+                    isMissingScopeOrExpired = true
+                )
+            }
+            runCatching {
+                val req = Request.Builder()
+                    .url("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+                    .header("Authorization", "Bearer $tok")
+                    .get()
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        return@runCatching GoogleTokenVerification(ok = true, httpCode = resp.code)
+                    }
+                    val errObj = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
+                    val status = errObj?.optString("status").orEmpty()
+                    val msg = errObj?.optString("message").orEmpty()
+                    val detail = listOf(status, msg).filter { it.isNotBlank() }.joinToString(": ")
+                        .ifBlank { "HTTP ${resp.code}" }
+                        .take(220)
+                    val lower = "$status $msg $raw".lowercase()
+                    val apiDisabled = lower.contains("service_disabled") ||
+                        lower.contains("accessnotconfigured") ||
+                        lower.contains("has not been used in project") ||
+                        lower.contains("is disabled")
+                    val scopeOrExpired = !apiDisabled && (
+                        resp.code == 401 ||
+                            lower.contains("insufficient") ||
+                            lower.contains("scope") ||
+                            lower.contains("invalid_credentials") ||
+                            lower.contains("unauthenticated")
+                        )
+                    GoogleTokenVerification(
+                        ok = false,
+                        httpCode = resp.code,
+                        detail = "HTTP ${resp.code} — $detail",
+                        isMissingScopeOrExpired = scopeOrExpired,
+                        isApiDisabled = apiDisabled
+                    )
+                }
+            }.getOrElse { err ->
+                GoogleTokenVerification(
+                    ok = false,
+                    httpCode = 0,
+                    detail = err.message?.take(160) ?: "Network error verifying Gmail token"
+                )
+            }
+        }
+
+    suspend fun verifyGmailAccessToken(accessToken: String): Boolean =
+        verifyGmailAccessTokenDetailed(accessToken).ok
 
     /**
      * Launches OAuth 2.0 + PKCE (S256) in a Chrome Custom Tab (no client secret needed!).
@@ -175,6 +231,7 @@ class GoogleOAuthManager(private val context: Context) {
             .appendQueryParameter("code_challenge_method", "S256")
             .appendQueryParameter("state", state)
             .appendQueryParameter("access_type", "offline")
+            .appendQueryParameter("include_granted_scopes", "true")
             .appendQueryParameter("prompt", "consent")
             .build()
 
@@ -218,7 +275,15 @@ class GoogleOAuthManager(private val context: Context) {
             val req = Request.Builder().url(TOKEN_ENDPOINT).post(form).build()
             http.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("Token exchange failed (HTTP ${resp.code})")
+                if (!resp.isSuccessful) {
+                    val errDetail = runCatching {
+                        val j = JSONObject(raw)
+                        listOf(j.optString("error"), j.optString("error_description"))
+                            .filter { it.isNotBlank() }
+                            .joinToString(": ")
+                    }.getOrDefault("")
+                    error("Token exchange failed (HTTP ${resp.code}${if (errDetail.isNotBlank()) " — $errDetail" else ""})")
+                }
                 val json = JSONObject(raw)
                 val access = json.optString("access_token")
                 val refresh = json.optString("refresh_token")

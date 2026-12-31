@@ -17,6 +17,7 @@ import java.util.Locale
 import androidx.lifecycle.viewModelScope
 import com.geminicharm.agent.AntigravityBridgeClient
 import com.geminicharm.agent.BridgeHealth
+import com.geminicharm.agent.CapabilityGapTracker
 import com.geminicharm.agent.DelegatedMediaBundle
 import com.geminicharm.agent.LunaMediaIntentGate
 import com.geminicharm.agent.LunaOrchestrator
@@ -36,6 +37,7 @@ import com.geminicharm.model.AvatarAccessory
 import com.geminicharm.model.AvatarForm
 import com.geminicharm.model.AvatarMood
 import com.geminicharm.model.AvatarPalette
+import com.geminicharm.model.CapabilityGapStatus
 import com.geminicharm.model.CharmConfig
 import com.geminicharm.model.CharmPersona
 import com.geminicharm.model.CharmTask
@@ -43,6 +45,7 @@ import com.geminicharm.model.CharmVoice
 import com.geminicharm.model.ChatMessage
 import com.geminicharm.model.FaceGazeState
 import com.geminicharm.model.LiveConnectionState
+import com.geminicharm.model.LunaCapabilityGap
 import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.model.LunaSelfRule
 import com.geminicharm.model.MemoryFact
@@ -109,6 +112,7 @@ data class CharmUiState(
     val isApkUpdateBusy: Boolean = false,
     val pendingApkUpdate: PendingApkUpdate? = null,
     val selfRules: List<LunaSelfRule> = emptyList(),
+    val capabilityGaps: List<LunaCapabilityGap> = emptyList(),
     val starFieldContext: StarFieldContext = StarFieldContext()
 )
 
@@ -138,6 +142,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             memories = storage.loadMemories(),
             miniApps = storage.loadMiniApps(),
             selfRules = storage.loadSelfRules(),
+            capabilityGaps = storage.loadCapabilityGaps(),
             pinballHighScore = storage.loadPinballHighScore(),
             isLockedByBiometric = storage.loadConfig().biometricLockEnabled,
             appSigningSha1 = googleOAuthManager.getSigningSha1Fingerprint()
@@ -273,7 +278,37 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         onInvestigateHolistically = { query, dateHint ->
             runLiveCrossSourceLookup(query, dateHint)
         },
-        getMotionState = { motionEngine.motionState.value }
+        getMotionState = { motionEngine.motionState.value },
+        onLogCapabilityGap = { category, summary, userReq, toolName, errorDetail ->
+            val parsed = CapabilityGapTracker.parseCategory(category)
+            val gap = LunaCapabilityGap(
+                category = parsed,
+                userRequest = userReq.ifBlank { captureVerbatimUserMessage() }.take(240),
+                summary = summary.trim().take(180),
+                toolName = toolName.trim(),
+                errorDetail = errorDetail.trim().take(220)
+            )
+            recordCapabilityGap(gap)
+            org.json.JSONObject()
+                .put("status", "logged")
+                .put("id", gap.id)
+                .put("category", gap.category.name)
+                .put("summary", gap.summary)
+        },
+        onEvolveFromFailures = { focusNote ->
+            evolveFromCapabilityGaps(focusNote)
+        },
+        onToolOutcome = { name, args, result ->
+            val detected = CapabilityGapTracker.classifyToolOutcome(
+                toolName = name,
+                args = args,
+                response = result.responseJson,
+                userRequest = captureVerbatimUserMessage()
+            )
+            if (detected != null) {
+                recordCapabilityGap(detected)
+            }
+        }
     )
 
     private val orchestrator: LunaOrchestrator = LunaOrchestrator(
@@ -605,7 +640,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             selfRules = state.selfRules,
             safetyLevel = state.config.safetyLevel,
             deviceContextSnapshot = contextSnapshot,
-            recentEpisodes = recentMemoryEpisodes
+            recentEpisodes = recentMemoryEpisodes,
+            capabilityGaps = state.capabilityGaps
         )
     }
 
@@ -644,6 +680,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun attachLifecycleOwner(owner: LifecycleOwner) {
         lifecycleOwnerRef = WeakReference(owner)
         syncFaceTrackingState()
+    }
+
+    fun attachForegroundActivity(activity: Activity?) {
+        actionEngine.attachForegroundActivity(activity)
     }
 
     fun onCameraFrameCaptured(jpegBytes: ByteArray) {
@@ -722,6 +762,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { reply ->
                 appendMessage(ChatMessage(isUser = false, text = reply))
                 persistTurnToLongTermMemory(clean, reply, source = "luna_text")
+                CapabilityGapTracker.detectResponseWall(clean, reply)?.let { recordCapabilityGap(it) }
                 setTemporaryMood(AvatarMood.HAPPY, 3500L)
             }.onFailure { err ->
                 appendMessage(
@@ -774,7 +815,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             activity = activity,
             accountEmail = _uiState.value.config.googleAccountEmail,
             onAuthorizedImmediately = { accessToken ->
-                onNativeGoogleTokenReceived(accessToken)
+                onNativeGoogleTokenReceived(accessToken, activity)
             },
             onNeedsUserConsent = { pendingIntent ->
                 onNeedsNativeConsent(pendingIntent)
@@ -803,18 +844,32 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun onNativeGoogleTokenReceived(accessToken: String) {
+    fun onNativeGoogleTokenReceived(accessToken: String, activity: Activity? = null) {
         viewModelScope.launch {
             val email = googleOAuthManager.fetchUserEmail(accessToken)
-            val gmailOk = googleOAuthManager.verifyGmailAccessToken(accessToken)
-            if (!gmailOk) {
+            val verification = googleOAuthManager.verifyGmailAccessTokenDetailed(accessToken)
+            if (!verification.ok) {
+                val clientId = _uiState.value.config.googleOAuthClientId.trim()
+                // If Play Services handed back a stale/expired token or missing granular Gmail scope,
+                // seamlessly fall back to PKCE OAuth with prompt=consent + access_type=offline so the
+                // user can approve scopes cleanly and get a permanent refresh_token.
+                if (verification.isMissingScopeOrExpired && activity != null && clientId.isNotBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            isGoogleAuthBusy = true,
+                            googleAuthStatus = "Refreshing Google consent in browser (check Gmail & Drive boxes)..."
+                        )
+                    }
+                    val pkce = googleOAuthManager.launchPkceBrowserAuth(activity, clientId)
+                    if (pkce.isSuccess) return@launch
+                }
                 _uiState.update {
                     it.copy(
                         isGoogleAuthBusy = false,
-                        googleAuthStatus = "Google token rejected by Gmail API — check Gmail scope / API enablement and tap Sign in again."
+                        googleAuthStatus = "Google rejected token: ${verification.detail}"
                     )
                 }
-                showBanner("Google token rejected by Gmail — please re-authorize")
+                showBanner("Google auth error (HTTP ${verification.httpCode})")
                 return@launch
             }
             updateConfig {
@@ -849,6 +904,21 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isGoogleAuthBusy = true, googleAuthStatus = "Finishing Google sign-in...") }
             val res = googleOAuthManager.handlePkceRedirect(uri)
             res.onSuccess { tokens ->
+                val verification = googleOAuthManager.verifyGmailAccessTokenDetailed(tokens.accessToken)
+                if (!verification.ok) {
+                    _uiState.update {
+                        it.copy(
+                            isGoogleAuthBusy = false,
+                            googleAuthStatus = if (verification.isMissingScopeOrExpired) {
+                                "Gmail access wasn't granted (${verification.detail}). Tap Sign in again and check the Gmail & Drive boxes."
+                            } else {
+                                "Google rejected token: ${verification.detail}"
+                            }
+                        )
+                    }
+                    showBanner("Google verification failed (HTTP ${verification.httpCode})")
+                    return@onSuccess
+                }
                 updateConfig {
                     it.copy(
                         googleAccessToken = tokens.accessToken,
@@ -860,11 +930,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isGoogleAuthBusy = false,
-                        googleAuthStatus = "Connected as ${tokens.accountEmail.ifBlank { "Google Account" }}"
+                        googleAuthStatus = "Connected & verified as ${tokens.accountEmail.ifBlank { "Google Account" }}"
                     )
                 }
                 hapticTick(strong = true)
-                showBanner("Connected to Google!")
+                showBanner("Connected & verified with Google!")
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -1828,6 +1898,25 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
         // Cancel any superseded in-flight delegation so stale replies never barge in over a newer request
         activeDelegationJob?.cancel()
+        val effectiveGoal = if (selfModify) {
+            val openGaps = _uiState.value.capabilityGaps.filter { it.status == CapabilityGapStatus.OPEN }
+            if (openGaps.isNotEmpty()) {
+                val updatedGaps = CapabilityGapTracker.markStatus(
+                    _uiState.value.capabilityGaps,
+                    fromStatuses = setOf(CapabilityGapStatus.OPEN),
+                    toStatus = CapabilityGapStatus.EVOLVING
+                )
+                storage.saveCapabilityGaps(updatedGaps)
+                _uiState.update { it.copy(capabilityGaps = updatedGaps) }
+            }
+            if (openGaps.isNotEmpty() && !goal.contains("Logged capability gaps", ignoreCase = true)) {
+                CapabilityGapTracker.buildSelfEvolutionPrompt(openGaps, focusNote = goal)
+            } else {
+                goal
+            }
+        } else {
+            goal
+        }
         activeDelegationJob = viewModelScope.launch {
             var audioWavBytes: ByteArray? = initialPttAudioWav
             var photoBytes: ByteArray? = if (mediaPlan.attachPhoto) freshCameraFrames.lastOrNull() else null
@@ -1935,7 +2024,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             val started = antigravityBridge.delegateTask(
                 baseUrl = cfg.antigravityBridgeUrl,
                 token = cfg.antigravityBridgeToken,
-                goal = goal,
+                goal = effectiveGoal,
                 selfModify = selfModify,
                 userMessage = verbatimUser,
                 recentContext = recentCtx,
@@ -1943,9 +2032,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             )
             started.onFailure { err ->
                 val msg = err.message ?: "Could not reach Antigravity Bridge"
+                if (selfModify) revertEvolvingCapabilityGaps()
                 _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
                 deliverAntigravityResponseToLuna(
-                    goal = goal,
+                    goal = effectiveGoal,
                     selfModify = selfModify,
                     replyText = "Could not reach Antigravity: $msg",
                     apkUpdated = false
@@ -1959,6 +2049,13 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     onTick = { status -> _uiState.update { it.copy(bridgeStatus = status) } }
                 )
                 polled.onSuccess { res ->
+                    if (selfModify) {
+                        if (res.apkUpdated) {
+                            markEvolvingCapabilityGapsResolved(res.reply)
+                        } else {
+                            revertEvolvingCapabilityGaps()
+                        }
+                    }
                     _uiState.update {
                         it.copy(
                             isBridgeBusy = false,
@@ -1966,7 +2063,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     deliverAntigravityResponseToLuna(
-                        goal = goal,
+                        goal = effectiveGoal,
                         selfModify = selfModify,
                         replyText = res.reply,
                         apkUpdated = res.apkUpdated
@@ -1978,9 +2075,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     val msg = err.message ?: "Remote task timed out"
+                    if (selfModify) revertEvolvingCapabilityGaps()
                     _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
                     deliverAntigravityResponseToLuna(
-                        goal = goal,
+                        goal = effectiveGoal,
                         selfModify = selfModify,
                         replyText = msg,
                         apkUpdated = false
@@ -2072,6 +2170,21 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 put("accessory", org.json.JSONArray(AvatarAccessory.entries.map { it.displayName }))
                 put("voice", org.json.JSONArray(CharmVoice.entries.map { it.apiName }))
             })
+            val openGaps = state.capabilityGaps.filter { it.status != CapabilityGapStatus.RESOLVED }
+            val gapsArr = org.json.JSONArray()
+            openGaps.take(8).forEach { g ->
+                gapsArr.put(
+                    org.json.JSONObject()
+                        .put("id", g.id)
+                        .put("category", g.category.name)
+                        .put("status", g.status.name)
+                        .put("summary", g.summary)
+                        .put("tool", g.toolName)
+                        .put("error", g.errorDetail)
+                )
+            }
+            put("open_capability_gaps_count", openGaps.size)
+            put("open_capability_gaps", gapsArr)
         }
     }
 
@@ -2202,6 +2315,74 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _uiState.value.selfRules.filterNot { it.id == id }
         storage.saveSelfRules(updated)
         _uiState.update { it.copy(selfRules = updated) }
+    }
+
+    private fun recordCapabilityGap(gap: LunaCapabilityGap) {
+        if (gap.summary.isBlank()) return
+        val updated = CapabilityGapTracker.mergeOrAddGap(_uiState.value.capabilityGaps, gap)
+        storage.saveCapabilityGaps(updated)
+        _uiState.update { it.copy(capabilityGaps = updated) }
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isNotBlank()) {
+            viewModelScope.launch {
+                antigravityBridge.logCapabilityGap(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    category = gap.category.name,
+                    summary = gap.summary,
+                    userRequest = gap.userRequest,
+                    toolName = gap.toolName,
+                    errorDetail = gap.errorDetail
+                )
+            }
+        }
+    }
+
+    private fun markEvolvingCapabilityGapsResolved(resolutionNote: String) {
+        val updated = CapabilityGapTracker.markStatus(
+            _uiState.value.capabilityGaps,
+            fromStatuses = setOf(CapabilityGapStatus.EVOLVING),
+            toStatus = CapabilityGapStatus.RESOLVED
+        )
+        storage.saveCapabilityGaps(updated)
+        _uiState.update { it.copy(capabilityGaps = updated) }
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isNotBlank()) {
+            viewModelScope.launch {
+                antigravityBridge.resolveCapabilityGaps(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    note = resolutionNote
+                )
+            }
+        }
+    }
+
+    private fun revertEvolvingCapabilityGaps() {
+        val updated = CapabilityGapTracker.markStatus(
+            _uiState.value.capabilityGaps,
+            fromStatuses = setOf(CapabilityGapStatus.EVOLVING),
+            toStatus = CapabilityGapStatus.OPEN
+        )
+        storage.saveCapabilityGaps(updated)
+        _uiState.update { it.copy(capabilityGaps = updated) }
+    }
+
+    fun deleteCapabilityGap(id: String) {
+        val updated = _uiState.value.capabilityGaps.filterNot { it.id == id }
+        storage.saveCapabilityGaps(updated)
+        _uiState.update { it.copy(capabilityGaps = updated) }
+    }
+
+    fun evolveFromCapabilityGaps(focusNote: String = ""): org.json.JSONObject {
+        val prompt = CapabilityGapTracker.buildSelfEvolutionPrompt(
+            gaps = _uiState.value.capabilityGaps,
+            focusNote = focusNote
+        )
+        return startAntigravityDelegation(
+            goal = prompt,
+            selfModify = true
+        )
     }
 
     private fun upgradeMiniAppByTitle(titleQuery: String, improvement: String): Boolean {
@@ -2354,6 +2535,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             val lastUser = lastVerbatimUserMessage.trim()
             if (lastUser.isNotBlank()) {
                 persistTurnToLongTermMemory(lastUser, text, source = "luna_live")
+                CapabilityGapTracker.detectResponseWall(lastUser, text)?.let { recordCapabilityGap(it) }
             }
         }
     }

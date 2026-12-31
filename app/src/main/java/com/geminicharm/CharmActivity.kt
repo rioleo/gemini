@@ -141,7 +141,7 @@ class CharmActivity : AppCompatActivity() {
                     .getAuthorizationResultFromIntent(result.data)
                 val token = authResult.accessToken.orEmpty()
                 if (token.isNotBlank()) {
-                    viewModel.onNativeGoogleTokenReceived(token)
+                    viewModel.onNativeGoogleTokenReceived(token, this)
                 } else {
                     viewModel.onNativeGoogleAuthCancelled("No access token returned by Google.")
                 }
@@ -296,6 +296,7 @@ class CharmActivity : AppCompatActivity() {
                                 memories = state.memories,
                                 agentRuns = agentRuns,
                                 selfRules = state.selfRules,
+                                capabilityGaps = state.capabilityGaps,
                                 isSendingText = state.isSendingText,
                                 onSendText = { viewModel.sendTextMessage(it) },
                                 onAddTask = { viewModel.addManualTask(it) },
@@ -305,6 +306,8 @@ class CharmActivity : AppCompatActivity() {
                                 onDelegateGoal = { viewModel.delegateAutonomousGoal(it) },
                                 onCancelAgentRun = { viewModel.cancelAgentRun(it) },
                                 onDeleteSelfRule = { viewModel.deleteSelfRule(it) },
+                                onEvolveFromFailures = { viewModel.evolveFromCapabilityGaps() },
+                                onDeleteCapabilityGap = { viewModel.deleteCapabilityGap(it) },
                                 onClearHistory = { viewModel.clearHistory() },
                                 onDismiss = { overlay = ActiveOverlay.NONE }
                             )
@@ -443,11 +446,13 @@ class CharmActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        viewModel.attachForegroundActivity(this)
         viewModel.onAppForegrounded()
     }
 
     override fun onPause() {
         super.onPause()
+        viewModel.attachForegroundActivity(null)
         viewModel.onPttPressEnd()
         viewModel.onAppBackgrounded()
     }
@@ -961,7 +966,6 @@ private fun CharmMainStage(
                     liveState = state.liveState,
                     isPttHeld = state.isPttHeld,
                     isModelSpeaking = state.isModelSpeaking,
-                    starFieldContext = state.starFieldContext,
                     audioLevelsFlow = audioLevelsFlow
                 )
             }
