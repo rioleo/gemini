@@ -37,17 +37,24 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -82,9 +89,11 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -770,8 +779,7 @@ private fun CharmMainStage(
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .topCameraSafePadding(horizontal = 16.dp, bottom = 14.dp)
                     .clip(CircleShape)
                     .background(Color(0xFF0E1D1A).copy(alpha = 0.92f))
                     .border(1.dp, Color(0xFF3BF0C5).copy(alpha = 0.75f), CircleShape)
@@ -799,8 +807,7 @@ private fun CharmMainStage(
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .topCameraSafePadding(horizontal = 16.dp, bottom = 14.dp),
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -917,8 +924,7 @@ private fun CharmMainStage(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(top = 16.dp, start = 16.dp)
+                .topCameraSafePadding(horizontal = 16.dp, bottom = 0.dp)
                 .size(width = 162.dp, height = 216.dp)
         ) {
             CameraVisionOverlay(
@@ -1040,6 +1046,29 @@ private fun CharmMainStage(
             }
         }
     }
+}
+
+/**
+ * Applies horizontal display-cutout insets and a top clearance that persists even when
+ * status bars are hidden in immersive mode, keeping top controls clear of camera bumps.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Modifier.topCameraSafePadding(
+    horizontal: Dp = 16.dp,
+    extraTop: Dp = 20.dp,
+    minBaseInset: Dp = 40.dp,
+    bottom: Dp = 0.dp
+): Modifier {
+    val density = LocalDensity.current
+    val insetTopPx = WindowInsets.displayCutout
+        .union(WindowInsets.statusBarsIgnoringVisibility)
+        .getTop(density)
+    val systemTopDp = with(density) { insetTopPx.toDp() }
+    val topClearance = maxOf(systemTopDp, minBaseInset) + extraTop
+    return this
+        .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+        .padding(start = horizontal, end = horizontal, top = topClearance, bottom = bottom)
 }
 
 @Composable
