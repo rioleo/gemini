@@ -436,7 +436,7 @@ internal fun DrawScope.renderStarField(
         val bx = (bg.xNorm * size.width + sim.parallaxX * 0.14f - sim.faceOffsetX * 26f).mod(size.width)
         val by = (bg.yNorm * size.height + sim.parallaxY * 0.14f - sim.faceOffsetY * 14f).mod(size.height)
         drawCircle(
-            color = c.copy(alpha = (0.04f + tw * (0.12f + sim.momentum * 0.05f)) * sleepyDim),
+            color = c.copy(alpha = (0.07f + tw * (0.16f + sim.momentum * 0.06f)) * sleepyDim),
             radius = bg.radius * deepScale,
             center = Offset(bx, by)
         )
@@ -626,17 +626,17 @@ internal fun DrawScope.renderStarField(
         projY[i] = center.y + ry * cloudRadius * persp
         projZ[i] = rz
 
-        val depthAlpha = ((rz + 1.45f) / 2.9f).coerceIn(0.14f, 1.0f)
+        val depthAlpha = ((rz + 1.55f) / 2.45f).coerceIn(0.24f, 1.0f)
         // Asymmetric harmonic twinkle so stars shimmer organically instead of marching in lockstep
         val twWave = sin(sim.breathAngle * s.twinkleSpeed + s.phase) * 0.72f +
             sin(sim.flowTime * (s.twinkleSpeed * 1.6f) + s.phase * 1.7f) * 0.28f
-        val twinkle = (0.60f + 0.40f * twWave).coerceIn(0.18f, 1.0f)
+        val twinkle = (0.70f + 0.30f * twWave).coerceIn(0.32f, 1.0f)
         val tierFade = when (s.tier) {
-            0 -> 0.98f
-            1 -> 0.87f
-            else -> (0.54f + sim.curiosity * 0.14f).coerceAtMost(0.76f)
+            0 -> 1.0f
+            1 -> 0.93f
+            else -> (0.66f + sim.curiosity * 0.14f).coerceAtMost(0.84f)
         }
-        projAlpha[i] = (depthAlpha * twinkle * tierFade * sleepyDim).coerceIn(0.08f, 1f)
+        projAlpha[i] = (depthAlpha * twinkle * tierFade * sleepyDim).coerceIn(0.15f, 1f)
         drawOrder[i] = i
     }
 
@@ -733,13 +733,14 @@ internal fun DrawScope.renderStarField(
         val depthScale = ((sz + 2.2f) / 2.5f).coerceIn(0.45f, 1.45f)
 
         val iridT = (s.hueSeed + sim.shimmerPhase + sz * 0.24f + (sx - center.x) / (cloudRadius * 3.4f)).mod(1f)
-        val starColor = sampleSemanticColor(
+        val baseStarColor = sampleSemanticColor(
             t = iridT,
             paletteTint = if (isListening) Color(0xFF7DF9E8) else palette.primary,
             semanticTint = semanticTint,
             tintWeight = semanticTintWeight,
             valence = sim.valence
         )
+        val starColor = lerp(baseStarColor, Color.White, 0.18f)
 
         val voiceBoost = if (s.tier == 0) {
             1f + sim.smoothVoice * 0.42f + sim.surgeEnergy * 0.18f + proudLift
@@ -749,67 +750,67 @@ internal fun DrawScope.renderStarField(
         val coreR = s.baseSize * scaleFactor * depthScale * voiceBoost
         val pos = Offset(sx, sy)
 
-        // Subtle, feather-soft glow
-        if (s.isHero && sz > -0.35f) {
+        // Soft, luminous starlight halo
+        if (s.isHero && sz > -0.45f) {
             drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.07f).coerceAtMost(0.12f)),
-                radius = coreR * 3.8f,
+                color = starColor.copy(alpha = (alpha * 0.12f).coerceAtMost(0.20f)),
+                radius = coreR * 4.0f,
                 center = pos
             )
             drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.15f).coerceAtMost(0.24f)),
+                color = starColor.copy(alpha = (alpha * 0.24f).coerceAtMost(0.36f)),
+                radius = coreR * 2.2f,
+                center = pos
+            )
+        } else if (s.tier <= 1 && sz > -0.20f) {
+            drawCircle(
+                color = starColor.copy(alpha = (alpha * 0.20f).coerceAtMost(0.28f)),
                 radius = coreR * 2.1f,
-                center = pos
-            )
-        } else if (s.tier <= 1 && sz > 0.05f) {
-            drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.14f).coerceAtMost(0.20f)),
-                radius = coreR * 2.0f,
                 center = pos
             )
         }
 
         // Tapered 4-point celestial star gleam on hero stars
         if (s.isHero && sz > -0.45f) {
-            val twinkleFlare = 0.72f + 0.48f * abs(sin(sim.breathAngle * s.twinkleSpeed + s.phase))
-            val rayLen = coreR * (3.6f + sim.smoothVoice * 2.6f + sim.arousal * 0.65f + sim.surgeEnergy * 1.1f) * twinkleFlare
+            val twinkleFlare = 0.76f + 0.44f * abs(sin(sim.breathAngle * s.twinkleSpeed + s.phase))
+            val rayLen = coreR * (3.9f + sim.smoothVoice * 2.6f + sim.arousal * 0.65f + sim.surgeEnergy * 1.1f) * twinkleFlare
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
                 rx = rayLen * 0.88f,
                 ry = rayLen * 1.12f,
                 waist = coreR * 0.48f,
-                color = starColor.copy(alpha = (alpha * 0.82f).coerceAtMost(0.95f))
+                color = starColor.copy(alpha = (alpha * 0.92f).coerceAtMost(0.98f))
             )
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
-                rx = rayLen * 0.50f,
-                ry = rayLen * 0.64f,
-                waist = coreR * 0.28f,
-                color = Color.White.copy(alpha = (alpha * 0.96f).coerceAtMost(1f))
+                rx = rayLen * 0.52f,
+                ry = rayLen * 0.66f,
+                waist = coreR * 0.30f,
+                color = Color.White.copy(alpha = alpha.coerceAtMost(1f))
             )
-        } else if (s.tier <= 1 && s.baseSize > 1.35f && sz > 0.1f) {
-            val microLen = coreR * (2.05f + sim.surgeEnergy * 0.45f)
+        } else if (s.tier <= 1 && s.baseSize > 1.35f && sz > -0.05f) {
+            val microLen = coreR * (2.15f + sim.surgeEnergy * 0.45f)
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
                 rx = microLen * 0.85f,
                 ry = microLen,
-                waist = coreR * 0.42f,
-                color = lerp(starColor, Color.White, 0.45f).copy(alpha = (alpha * 0.85f).coerceAtMost(0.95f))
+                waist = coreR * 0.44f,
+                color = lerp(starColor, Color.White, 0.52f).copy(alpha = (alpha * 0.92f).coerceAtMost(0.98f))
             )
         }
 
         // Pinpoint incandescent star nucleus
         drawCircle(
-            color = starColor.copy(alpha = (alpha * 1.05f).coerceAtMost(1f)),
-            radius = coreR * 0.85f,
+            color = starColor.copy(alpha = (alpha * 1.12f).coerceAtMost(1f)),
+            radius = coreR * 0.95f,
             center = pos
         )
         drawCircle(
-            color = Color.White.copy(alpha = (alpha * 0.96f).coerceAtMost(1f)),
-            radius = (coreR * 0.48f).coerceAtLeast(0.75f),
+            color = Color.White.copy(alpha = (alpha * 1.05f).coerceAtMost(1f)),
+            radius = (coreR * 0.56f).coerceAtLeast(0.85f),
             center = pos
         )
     }
