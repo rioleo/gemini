@@ -9,8 +9,11 @@ import android.provider.Settings
 import android.util.Base64
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -104,6 +107,11 @@ class AntigravityBridgeClient(private val context: Context) {
     private val downloadHttp = http.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    private val sseHttp = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     @Volatile
@@ -363,6 +371,97 @@ class AntigravityBridgeClient(private val context: Context) {
                 }
             }
             error("Antigravity task still running remotely (id=$taskId). Check your desktop Antigravity app.")
+        }
+    }
+
+    /**
+     * Subscribes to the bridge's Server-Sent Events push channel (`GET /events`) so Luna
+     * is notified instantaneously whenever a newly built APK appears—eliminating periodic polling.
+     * Reconnects cleanly with exponential backoff on transient network switches and exits
+     * promptly when the caller's coroutine scope is cancelled (e.g. app backgrounded).
+     */
+    suspend fun observeApkUpdateEvents(
+        baseUrl: String,
+        token: String,
+        onApkEvent: suspend (BridgeHealth) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext
+        var backoffMs = 2_000L
+        val job = currentCoroutineContext()[kotlinx.coroutines.Job]
+
+        while (currentCoroutineContext().isActive) {
+            var connectedOnce = false
+            for (base in candidateBaseUrls(baseUrl)) {
+                if (!currentCoroutineContext().isActive) break
+                val req = Request.Builder()
+                    .url("$base/events")
+                    .header("Authorization", "Bearer ${token.trim()}")
+                    .header("Accept", "text/event-stream")
+                    .get()
+                    .build()
+                val call: Call = sseHttp.newCall(req)
+                val cancelHandle = job?.invokeOnCompletion { call.cancel() }
+                try {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) return@use
+                        connectedOnce = true
+                        backoffMs = 2_000L
+                        markWorkingBaseUrl(base)
+
+                        val reader = resp.body?.charStream()?.buffered() ?: return@use
+                        var currentEvent = ""
+                        val dataBuf = StringBuilder()
+                        while (currentCoroutineContext().isActive) {
+                            val line = reader.readLine() ?: break
+                            when {
+                                line.startsWith(":") -> continue // keepalive comment
+                                line.startsWith("event:") -> {
+                                    currentEvent = line.removePrefix("event:").trim()
+                                }
+                                line.startsWith("data:") -> {
+                                    if (dataBuf.isNotEmpty()) dataBuf.append('\n')
+                                    dataBuf.append(line.removePrefix("data:").trim())
+                                }
+                                line.isEmpty() -> {
+                                    val payloadStr = dataBuf.toString()
+                                    val ev = currentEvent
+                                    currentEvent = ""
+                                    dataBuf.setLength(0)
+                                    if (payloadStr.isNotBlank() && (ev == "hello" || ev == "apk_update")) {
+                                        val json = runCatching { JSONObject(payloadStr) }.getOrNull()
+                                        if (json != null) {
+                                            val transport = when {
+                                                isTailscaleUrl(base) -> "Tailscale HTTPS"
+                                                base.contains("127.0.0.1") -> "USB Tunnel"
+                                                else -> "Remote HTTPS"
+                                            }
+                                            onApkEvent(
+                                                BridgeHealth(
+                                                    ok = true,
+                                                    antigravityConnected = true,
+                                                    apkAvailable = json.optBoolean("apk_available", false),
+                                                    message = "Connected via $transport",
+                                                    apkUpdatedMs = json.optLong("apk_updated_ms", 0L),
+                                                    apkSizeBytes = json.optLong("apk_size", 0L),
+                                                    apkSha256 = json.optString("apk_sha256", "").trim()
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Transient network switch or cancellation; loop below handles backoff/exit
+                } finally {
+                    cancelHandle?.dispose()
+                }
+                if (connectedOnce) break
+            }
+            if (!currentCoroutineContext().isActive) break
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
         }
     }
 

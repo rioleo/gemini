@@ -21,11 +21,13 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -472,6 +474,90 @@ def build_prompt_for_antigravity(
     )
 
 
+class ApkUpdateBroadcaster:
+    """
+    Lightweight local APK file watcher + Server-Sent Events (SSE) push broadcaster.
+    Checks APK_PATH.stat() locally once per second (zero network traffic, zero rehashing unless
+    mtime/size changes), debounces briefly so Gradle finishes writing, and pushes an immediate
+    `apk_update` SSE event to all connected Gemini Luna clients.
+    """
+
+    def __init__(self, get_metadata_fn):
+        self._get_metadata = get_metadata_fn
+        self._lock = threading.Lock()
+        self._subscribers: set = set()
+        self._last_stat_key = None
+        self._started = False
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self._last_stat_key = self._stat_key()
+        t = threading.Thread(target=self._watch_loop, name="apk-sse-watcher", daemon=True)
+        t.start()
+
+    @staticmethod
+    def _stat_key():
+        if not APK_PATH.exists():
+            return None
+        try:
+            st = APK_PATH.stat()
+            return (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+        except OSError:
+            return None
+
+    def subscribe(self) -> queue.Queue:
+        q = queue.Queue(maxsize=16)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def broadcast(self, event_name: str, payload: dict):
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait((event_name, payload))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event_name, payload))
+                except Exception:
+                    pass
+
+    def _watch_loop(self):
+        while True:
+            time.sleep(1.0)
+            cur_key = self._stat_key()
+            if cur_key is None or cur_key == self._last_stat_key:
+                continue
+            # Debounce briefly so Gradle finishes writing/closing the APK before hashing & pushing
+            time.sleep(1.2)
+            stable_key = self._stat_key()
+            if stable_key != cur_key:
+                continue
+            self._last_stat_key = stable_key
+            apk_avail, apk_updated_ms, apk_size, apk_sha256 = self._get_metadata()
+            if not apk_avail or not apk_sha256:
+                continue
+            payload = {
+                "apk_available": True,
+                "apk_updated_ms": apk_updated_ms,
+                "apk_size": apk_size,
+                "apk_sha256": apk_sha256,
+            }
+            sys.stderr.write(
+                f"[LunaBridge] Pushing apk_update SSE event (sha256={apk_sha256[:12]}..., size={apk_size})\n"
+            )
+            self.broadcast("apk_update", payload)
+
+
 class LunaBridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     token: str = ""
@@ -479,6 +565,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     apk_mtime_by_task: dict = {}
     created_at_by_task: dict = {}
     _apk_hash_cache: dict = {}
+    apk_broadcaster = None
 
     @classmethod
     def _get_apk_metadata(cls) -> tuple:
@@ -552,6 +639,10 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             return
 
         if not self._check_auth():
+            return
+
+        if self.path == "/events" or self.path.startswith("/events?"):
+            self._handle_sse_events()
             return
 
         if self.path == "/apk/latest":
@@ -637,12 +728,106 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Unknown route"})
 
+    def _write_sse_frame(self, event_name: str, payload: dict):
+        data = json.dumps(payload, separators=(",", ":"))
+        frame = f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+    def _handle_sse_events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.close_connection = True
+
+        broadcaster = self.apk_broadcaster
+        sub_q = broadcaster.subscribe() if broadcaster is not None else None
+        try:
+            apk_avail, apk_updated_ms, apk_size, apk_sha256 = self._get_apk_metadata()
+            self._write_sse_frame(
+                "hello",
+                {
+                    "apk_available": apk_avail,
+                    "apk_updated_ms": apk_updated_ms,
+                    "apk_size": apk_size,
+                    "apk_sha256": apk_sha256,
+                },
+            )
+            while True:
+                if sub_q is None:
+                    time.sleep(25.0)
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                try:
+                    event_name, payload = sub_q.get(timeout=25.0)
+                    self._write_sse_frame(event_name, payload)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            if broadcaster is not None and sub_q is not None:
+                broadcaster.unsubscribe(sub_q)
+
     def do_POST(self):
         if not self._check_auth():
             return
 
         if self.path != "/delegate":
             self._send_json(404, {"error": "Unknown route"})
+
+    def _write_sse_frame(self, event_name: str, payload: dict):
+        data = json.dumps(payload, separators=(",", ":"))
+        frame = f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+    def _handle_sse_events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.close_connection = True
+
+        broadcaster = self.apk_broadcaster
+        sub_q = broadcaster.subscribe() if broadcaster is not None else None
+        try:
+            apk_avail, apk_updated_ms, apk_size, apk_sha256 = self._get_apk_metadata()
+            self._write_sse_frame(
+                "hello",
+                {
+                    "apk_available": apk_avail,
+                    "apk_updated_ms": apk_updated_ms,
+                    "apk_size": apk_size,
+                    "apk_sha256": apk_sha256,
+                },
+            )
+            while True:
+                if sub_q is None:
+                    time.sleep(25.0)
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                try:
+                    event_name, payload = sub_q.get(timeout=25.0)
+                    self._write_sse_frame(event_name, payload)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            if broadcaster is not None and sub_q is not None:
+                broadcaster.unsubscribe(sub_q)
             return
 
         try:
@@ -743,6 +928,9 @@ def main():
     token = load_or_create_token()
     LunaBridgeHandler.token = token
     LunaBridgeHandler.default_model = args.model
+    broadcaster = ApkUpdateBroadcaster(LunaBridgeHandler._get_apk_metadata)
+    broadcaster.start()
+    LunaBridgeHandler.apk_broadcaster = broadcaster
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True

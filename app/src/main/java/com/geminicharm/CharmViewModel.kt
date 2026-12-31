@@ -161,10 +161,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private var fallbackTtsReady: Boolean = false
     private var moodResetJob: Job? = null
     private var bannerResetJob: Job? = null
-    private var updatePollJob: Job? = null
+    private var updatePushJob: Job? = null
     private val isUpdateCheckRunning = AtomicBoolean(false)
-    @Volatile
-    private var lastUpdateCheckMs: Long = 0L
     @Volatile
     private var isForegrounded: Boolean = false
     @Volatile
@@ -445,15 +443,15 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 launchPendingApkInstaller(file, pending.updatedMs, pending.sha256, manualTrigger = true)
             }
         }
-        startAutoUpdatePolling()
+        startApkUpdatePushStream()
     }
 
     fun onAppBackgrounded() {
         isForegrounded = false
         motionEngine.stop()
         faceGazeTracker.stop(resetToCenter = false)
-        updatePollJob?.cancel()
-        updatePollJob = null
+        updatePushJob?.cancel()
+        updatePushJob = null
     }
 
     fun onAppStopped() {
@@ -658,7 +656,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         setTemporaryMood(AvatarMood.HAPPY, 2500L)
         syncFaceTrackingState()
         maybeLaunchDeferredApkInstaller()
-        viewModelScope.launch { checkForBridgeAppUpdate(manualTest = false) }
+        startApkUpdatePushStream()
     }
 
     fun lockNow() {
@@ -902,6 +900,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             syncFaceTrackingState()
         }
+        if (prev.antigravityBridgeUrl != next.antigravityBridgeUrl ||
+            prev.antigravityBridgeToken != next.antigravityBridgeToken
+        ) {
+            startApkUpdatePushStream()
+        }
     }
 
     fun updatePersona(transform: (CharmPersona) -> CharmPersona) {
@@ -1099,15 +1102,24 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun startAutoUpdatePolling() {
-        updatePollJob?.cancel()
-        updatePollJob = viewModelScope.launch {
-            while (isForegrounded) {
-                val now = System.currentTimeMillis()
-                if (now - lastUpdateCheckMs >= 10_000L) {
-                    checkForBridgeAppUpdate(manualTest = false)
-                }
-                delay(45_000L)
+    /**
+     * Opens a single lightweight Server-Sent Events (SSE) push stream (`GET /events`) to the
+     * Antigravity Host Bridge while foregrounded. Zero periodic polling—the bridge pushes
+     * `apk_update` instantaneously whenever a new APK is built.
+     */
+    private fun startApkUpdatePushStream() {
+        updatePushJob?.cancel()
+        val state = _uiState.value
+        val cfg = state.config
+        if (!isForegrounded || state.isLockedByBiometric || cfg.antigravityBridgeToken.isBlank()) {
+            return
+        }
+        updatePushJob = viewModelScope.launch {
+            antigravityBridge.observeApkUpdateEvents(
+                baseUrl = cfg.antigravityBridgeUrl,
+                token = cfg.antigravityBridgeToken
+            ) { pushedHealth ->
+                handleApkUpdateHealth(pushedHealth, manualTest = false)
             }
         }
     }
@@ -1118,22 +1130,26 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         if (!manualTest) {
             if (state.isLockedByBiometric || state.isBridgeBusy || cfg.antigravityBridgeToken.isBlank()) return
         }
+        if (manualTest) {
+            _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Testing bridge...") }
+        }
+        val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+        if (!health.ok) {
+            if (manualTest) {
+                _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = "Bridge error: ${health.message}") }
+            }
+            return
+        }
+        if (manualTest) hapticTick(strong = true)
+        handleApkUpdateHealth(health, manualTest = manualTest)
+    }
+
+    private suspend fun handleApkUpdateHealth(health: BridgeHealth, manualTest: Boolean) {
+        val state = _uiState.value
+        val cfg = state.config
+        if (!manualTest && (state.isLockedByBiometric || cfg.antigravityBridgeToken.isBlank())) return
         if (!isUpdateCheckRunning.compareAndSet(false, true)) return
         try {
-            lastUpdateCheckMs = System.currentTimeMillis()
-            if (manualTest) {
-                _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Testing bridge...") }
-            }
-            val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
-            if (!health.ok) {
-                if (manualTest) {
-                    _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = "Bridge error: ${health.message}") }
-                }
-                return
-            }
-
-            if (manualTest) hapticTick(strong = true)
-
             val installedLastUpdateMs = withContext(Dispatchers.IO) {
                 antigravityBridge.getInstalledAppLastUpdateTimeMs()
             }
