@@ -28,6 +28,7 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 private const val TWO_PI = (2.0 * PI).toFloat()
+private const val DEFAULT_STAR_SIZE_SCALE = 2.0f
 
 /**
  * Deterministic 3D star particle belonging to Luna's semi-organized iridescent star cloud.
@@ -781,78 +782,78 @@ internal fun DrawScope.renderStarField(
         val starColor = lerp(
             lerp(baseStarColor, Color(0xFF66D4FF), updatePulse * 0.28f),
             Color.White,
-            0.18f + updatePulse * 0.10f
+            0.06f + updatePulse * 0.08f
         )
 
         val voiceBoost = if (s.tier == 0) {
-            1f + sim.smoothVoice * 0.42f + sim.surgeEnergy * 0.18f + proudLift + updatePulse * 0.22f
+            1f + sim.smoothVoice * 0.28f + sim.surgeEnergy * 0.14f + proudLift + updatePulse * 0.16f
         } else {
-            1f + sim.smoothVoice * 0.22f + sim.surgeEnergy * 0.10f + updatePulse * 0.14f
+            1f + sim.smoothVoice * 0.16f + sim.surgeEnergy * 0.08f + updatePulse * 0.10f
         }
-        val coreR = s.baseSize * scaleFactor * depthScale * voiceBoost
+        val coreR = s.baseSize * DEFAULT_STAR_SIZE_SCALE * scaleFactor * depthScale * voiceBoost
         val pos = Offset(sx, sy)
 
-        // Soft, luminous starlight halo
+        // Soft, luminous starlight halo (gentle aura without overpowering glare)
         if (s.isHero && sz > -0.45f) {
             drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.12f).coerceAtMost(0.20f)),
-                radius = coreR * 4.0f,
+                color = starColor.copy(alpha = (alpha * 0.08f).coerceAtMost(0.12f)),
+                radius = coreR * 2.5f,
                 center = pos
             )
             drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.24f).coerceAtMost(0.36f)),
-                radius = coreR * 2.2f,
+                color = starColor.copy(alpha = (alpha * 0.14f).coerceAtMost(0.21f)),
+                radius = coreR * 1.6f,
                 center = pos
             )
         } else if (s.tier <= 1 && sz > -0.20f) {
             drawCircle(
-                color = starColor.copy(alpha = (alpha * 0.20f).coerceAtMost(0.28f)),
-                radius = coreR * 2.1f,
+                color = starColor.copy(alpha = (alpha * 0.12f).coerceAtMost(0.18f)),
+                radius = coreR * 1.5f,
                 center = pos
             )
         }
 
-        // Tapered 4-point celestial star gleam on hero stars
+        // Tapered 4-point celestial star gleam on hero stars (muted shine so doubled stars stay soft)
         if (s.isHero && sz > -0.45f) {
-            val twinkleFlare = 0.76f + 0.44f * abs(sin(sim.breathAngle * s.twinkleSpeed + s.phase))
-            val rayLen = coreR * (3.9f + sim.smoothVoice * 2.6f + sim.arousal * 0.65f + sim.surgeEnergy * 1.1f) * twinkleFlare
+            val twinkleFlare = 0.80f + 0.30f * abs(sin(sim.breathAngle * s.twinkleSpeed + s.phase))
+            val rayLen = coreR * (2.35f + sim.smoothVoice * 1.45f + sim.arousal * 0.38f + sim.surgeEnergy * 0.65f) * twinkleFlare
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
                 rx = rayLen * 0.88f,
                 ry = rayLen * 1.12f,
-                waist = coreR * 0.48f,
-                color = starColor.copy(alpha = (alpha * 0.92f).coerceAtMost(0.98f))
+                waist = coreR * 0.44f,
+                color = starColor.copy(alpha = (alpha * 0.50f).coerceAtMost(0.58f))
             )
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
-                rx = rayLen * 0.52f,
-                ry = rayLen * 0.66f,
-                waist = coreR * 0.30f,
-                color = Color.White.copy(alpha = alpha.coerceAtMost(1f))
+                rx = rayLen * 0.50f,
+                ry = rayLen * 0.64f,
+                waist = coreR * 0.28f,
+                color = lerp(starColor, Color.White, 0.52f).copy(alpha = (alpha * 0.52f).coerceAtMost(0.60f))
             )
         } else if (s.tier <= 1 && s.baseSize > 1.35f && sz > -0.05f) {
-            val microLen = coreR * (2.15f + sim.surgeEnergy * 0.45f)
+            val microLen = coreR * (1.42f + sim.surgeEnergy * 0.25f)
             drawCelestialStar(
                 path = sim.starPath,
                 center = pos,
                 rx = microLen * 0.85f,
                 ry = microLen,
-                waist = coreR * 0.44f,
-                color = lerp(starColor, Color.White, 0.52f).copy(alpha = (alpha * 0.92f).coerceAtMost(0.98f))
+                waist = coreR * 0.40f,
+                color = lerp(starColor, Color.White, 0.22f).copy(alpha = (alpha * 0.45f).coerceAtMost(0.54f))
             )
         }
 
-        // Pinpoint incandescent star nucleus
+        // Soft luminous star body & restrained inner core (larger presence, not glaring)
         drawCircle(
-            color = starColor.copy(alpha = (alpha * 1.12f).coerceAtMost(1f)),
+            color = starColor.copy(alpha = (alpha * 0.76f).coerceAtMost(0.80f)),
             radius = coreR * 0.95f,
             center = pos
         )
         drawCircle(
-            color = Color.White.copy(alpha = (alpha * 1.05f).coerceAtMost(1f)),
-            radius = (coreR * 0.56f).coerceAtLeast(0.85f),
+            color = lerp(starColor, Color.White, 0.68f).copy(alpha = (alpha * 0.54f).coerceAtMost(0.62f)),
+            radius = (coreR * 0.28f).coerceAtLeast(0.85f),
             center = pos
         )
     }
