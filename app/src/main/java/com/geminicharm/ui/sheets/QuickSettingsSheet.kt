@@ -263,13 +263,18 @@ fun QuickSettingsSheet(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Gmail & Drive indexed on-device",
+                            text = "Gmail & Drive connected (auto-refresh)",
                             color = Color(0xFF8B97B8),
                             fontSize = 11.sp
                         )
                     }
-                    OutlinedButton(onClick = onDisconnectGoogle) {
-                        Text("Disconnect", fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = onSignInWithGoogle, enabled = !isGoogleAuthBusy) {
+                            Text("Reconnect", fontSize = 11.sp)
+                        }
+                        OutlinedButton(onClick = onDisconnectGoogle) {
+                            Text("Disconnect", fontSize = 11.sp)
+                        }
                     }
                 }
             } else {

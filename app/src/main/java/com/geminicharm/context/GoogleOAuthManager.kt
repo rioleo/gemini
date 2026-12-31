@@ -1,5 +1,6 @@
 package com.geminicharm.context
 
+import android.accounts.Account
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
@@ -11,7 +12,9 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +22,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 data class GoogleOAuthTokens(
     val accessToken: String = "",
@@ -31,7 +35,8 @@ data class GoogleOAuthTokens(
 
     val isAccessTokenFresh: Boolean
         get() = accessToken.isNotBlank() &&
-            (expiresAtMs == 0L || System.currentTimeMillis() < expiresAtMs - 120_000L)
+            expiresAtMs > 0L &&
+            System.currentTimeMillis() < expiresAtMs - 120_000L
 }
 
 /**
@@ -55,12 +60,13 @@ class GoogleOAuthManager(private val context: Context) {
     @Volatile
     private var pendingClientId: String? = null
 
-    fun buildNativeAuthorizationRequest(): AuthorizationRequest {
-        return AuthorizationRequest.builder()
-            .setRequestedScopes(
-                SCOPES.map { Scope(it) }
-            )
-            .build()
+    fun buildNativeAuthorizationRequest(accountEmail: String = ""): AuthorizationRequest {
+        val builder = AuthorizationRequest.builder()
+            .setRequestedScopes(SCOPES.map { Scope(it) })
+        if (accountEmail.isNotBlank()) {
+            builder.setAccount(Account(accountEmail.trim(), "com.google"))
+        }
+        return builder.build()
     }
 
     /**
@@ -68,12 +74,13 @@ class GoogleOAuthManager(private val context: Context) {
      */
     fun launchNativeGoogleAuth(
         activity: Activity,
+        accountEmail: String = "",
         onAuthorizedImmediately: (accessToken: String) -> Unit,
         onNeedsUserConsent: (android.app.PendingIntent) -> Unit,
         onError: (String) -> Unit
     ) {
         Identity.getAuthorizationClient(activity)
-            .authorize(buildNativeAuthorizationRequest())
+            .authorize(buildNativeAuthorizationRequest(accountEmail))
             .addOnSuccessListener { result ->
                 val pending = result.pendingIntent
                 if (result.hasResolution() && pending != null) {
@@ -90,6 +97,58 @@ class GoogleOAuthManager(private val context: Context) {
             .addOnFailureListener { err ->
                 onError(err.message ?: "Native Google Sign-In unavailable; try adding an OAuth Client ID below.")
             }
+    }
+
+    /**
+     * Silently re-mints a fresh short-lived access token via Play Services AuthorizationClient
+     * for an already-consented Google account without showing any UI.
+     */
+    suspend fun refreshNativeAccessTokenSilently(
+        accountEmail: String = ""
+    ): Result<GoogleOAuthTokens> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = withTimeoutOrNull(8_000L) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    Identity.getAuthorizationClient(context)
+                        .authorize(buildNativeAuthorizationRequest(accountEmail))
+                        .addOnSuccessListener { result ->
+                            if (!cont.isActive) return@addOnSuccessListener
+                            if (result.hasResolution()) {
+                                cont.resume(null)
+                            } else {
+                                cont.resume(result.accessToken?.takeIf { it.isNotBlank() })
+                            }
+                        }
+                        .addOnFailureListener {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                }
+            } ?: error("Google requires interactive re-sign-in.")
+            val resolvedEmail = accountEmail.ifBlank { fetchUserEmail(token) }
+            GoogleOAuthTokens(
+                accessToken = token,
+                refreshToken = "",
+                expiresAtMs = System.currentTimeMillis() + 3_300_000L,
+                accountEmail = resolvedEmail
+            )
+        }
+    }
+
+    /**
+     * Directly verifies that an access token is currently accepted by Google's Gmail API
+     * (catches expired, revoked, or missing-scope tokens without passing tokens in URLs).
+     */
+    suspend fun verifyGmailAccessToken(accessToken: String): Boolean = withContext(Dispatchers.IO) {
+        val tok = accessToken.trim()
+        if (tok.isBlank()) return@withContext false
+        runCatching {
+            val req = Request.Builder()
+                .url("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+                .header("Authorization", "Bearer $tok")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
     }
 
     /**

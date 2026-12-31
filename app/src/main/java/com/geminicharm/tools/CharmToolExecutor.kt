@@ -28,6 +28,7 @@ class CharmToolExecutor(
     private val workspaceBridge: GoogleWorkspaceBridge,
     private val actionEngine: LunaActionEngine,
     private val getGoogleAccessToken: () -> String,
+    private val onRefreshGoogleAccessToken: () -> String = { getGoogleAccessToken() },
     private val isPersonalContextAllowed: () -> Boolean,
     private val getTasks: () -> List<CharmTask>,
     private val onAddTask: (CharmTask) -> Unit,
@@ -1052,7 +1053,11 @@ class CharmToolExecutor(
                 } else {
                     val q = args.optString("query")
                     ToolExecutionResult(
-                        workspaceBridge.searchGmail(getGoogleAccessToken(), q),
+                        workspaceBridge.searchGmail(
+                            accessToken = getGoogleAccessToken(),
+                            query = q,
+                            onRefreshToken = onRefreshGoogleAccessToken
+                        ),
                         badgeSummary = "Checked Gmail"
                     )
                 }
@@ -1064,7 +1069,11 @@ class CharmToolExecutor(
                 } else {
                     val q = args.optString("query")
                     ToolExecutionResult(
-                        workspaceBridge.searchGoogleDrive(getGoogleAccessToken(), q),
+                        workspaceBridge.searchGoogleDrive(
+                            accessToken = getGoogleAccessToken(),
+                            query = q,
+                            onRefreshToken = onRefreshGoogleAccessToken
+                        ),
                         badgeSummary = "Searched Google Drive"
                     )
                 }

@@ -196,7 +196,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         deviceContextProvider = deviceContextProvider,
         workspaceBridge = workspaceBridge,
         actionEngine = actionEngine,
-        getGoogleAccessToken = { resolveFreshGoogleAccessToken() },
+        getGoogleAccessToken = { resolveFreshGoogleAccessToken(forceRefresh = false) },
+        onRefreshGoogleAccessToken = { resolveFreshGoogleAccessToken(forceRefresh = true) },
         isPersonalContextAllowed = {
             _uiState.value.config.personalContextEnabled && !_uiState.value.isLockedByBiometric
         },
@@ -461,6 +462,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
         restoreOrCleanCachedLocalApk()
         syncLongTermMemoryFromHost()
+        verifyOrRefreshGoogleSessionOnForeground()
         startApkUpdatePushStream()
     }
 
@@ -769,6 +771,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
         googleOAuthManager.launchNativeGoogleAuth(
             activity = activity,
+            accountEmail = _uiState.value.config.googleAccountEmail,
             onAuthorizedImmediately = { accessToken ->
                 onNativeGoogleTokenReceived(accessToken)
             },
@@ -802,21 +805,32 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     fun onNativeGoogleTokenReceived(accessToken: String) {
         viewModelScope.launch {
             val email = googleOAuthManager.fetchUserEmail(accessToken)
+            val gmailOk = googleOAuthManager.verifyGmailAccessToken(accessToken)
+            if (!gmailOk) {
+                _uiState.update {
+                    it.copy(
+                        isGoogleAuthBusy = false,
+                        googleAuthStatus = "Google token rejected by Gmail API — check Gmail scope / API enablement and tap Sign in again."
+                    )
+                }
+                showBanner("Google token rejected by Gmail — please re-authorize")
+                return@launch
+            }
             updateConfig {
                 it.copy(
                     googleAccessToken = accessToken,
-                    googleTokenExpiresAtMs = System.currentTimeMillis() + 3500_000L,
+                    googleTokenExpiresAtMs = System.currentTimeMillis() + 3_300_000L,
                     googleAccountEmail = email
                 )
             }
             _uiState.update {
                 it.copy(
                     isGoogleAuthBusy = false,
-                    googleAuthStatus = if (email.isNotBlank()) "Connected as $email" else "Google Account connected!"
+                    googleAuthStatus = if (email.isNotBlank()) "Connected & verified as $email" else "Google Account connected & verified!"
                 )
             }
             hapticTick(strong = true)
-            showBanner("Google Account connected!")
+            showBanner("Google Account verified!")
         }
     }
 
@@ -878,7 +892,44 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun resolveFreshGoogleAccessToken(): String {
+    private fun verifyOrRefreshGoogleSessionOnForeground() {
+        val cfg = _uiState.value.config
+        if (!cfg.isGoogleConnected || _uiState.value.isLockedByBiometric) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = GoogleOAuthTokens(
+                accessToken = cfg.googleAccessToken,
+                refreshToken = cfg.googleRefreshToken,
+                expiresAtMs = cfg.googleTokenExpiresAtMs,
+                accountEmail = cfg.googleAccountEmail
+            )
+            val alreadyValid = current.isAccessTokenFresh &&
+                googleOAuthManager.verifyGmailAccessToken(current.accessToken)
+            if (alreadyValid) return@launch
+            val refreshed = resolveFreshGoogleAccessToken(forceRefresh = true)
+            if (refreshed.isNotBlank() && googleOAuthManager.verifyGmailAccessToken(refreshed)) {
+                _uiState.update {
+                    it.copy(
+                        googleAuthStatus = if (cfg.googleAccountEmail.isNotBlank()) {
+                            "Connected & verified as ${cfg.googleAccountEmail}"
+                        } else "Google Account connected"
+                    )
+                }
+            } else {
+                // Token was rejected even after refresh — stop pretending to be connected
+                updateConfig {
+                    it.copy(
+                        googleAccessToken = "",
+                        googleTokenExpiresAtMs = 0L
+                    )
+                }
+                _uiState.update {
+                    it.copy(googleAuthStatus = "Google session expired — tap Sign in with Google to reconnect.")
+                }
+            }
+        }
+    }
+
+    private fun resolveFreshGoogleAccessToken(forceRefresh: Boolean = false): String {
         val cfg = _uiState.value.config
         val current = GoogleOAuthTokens(
             accessToken = cfg.googleAccessToken,
@@ -886,12 +937,14 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             expiresAtMs = cfg.googleTokenExpiresAtMs,
             accountEmail = cfg.googleAccountEmail
         )
-        if (current.isAccessTokenFresh) return current.accessToken
+        if (!forceRefresh && current.isAccessTokenFresh) return current.accessToken
+
+        // 1. Try OAuth 2.0 refresh_token exchange if available (PKCE sign-in path)
         if (current.refreshToken.isNotBlank() && cfg.googleOAuthClientId.isNotBlank()) {
             val refreshed = runBlocking {
                 googleOAuthManager.refreshAccessToken(cfg.googleOAuthClientId, current)
             }.getOrNull()
-            if (refreshed != null) {
+            if (refreshed != null && refreshed.accessToken.isNotBlank()) {
                 updateConfig {
                     it.copy(
                         googleAccessToken = refreshed.accessToken,
@@ -900,6 +953,39 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return refreshed.accessToken
             }
+        }
+
+        // 2. Try silent Play Services Identity re-authorization (native 1-tap sign-in path — no refresh_token!)
+        if (cfg.isGoogleConnected) {
+            val nativeRefreshed = runBlocking {
+                googleOAuthManager.refreshNativeAccessTokenSilently(cfg.googleAccountEmail)
+            }.getOrNull()
+            if (nativeRefreshed != null && nativeRefreshed.accessToken.isNotBlank()) {
+                updateConfig {
+                    it.copy(
+                        googleAccessToken = nativeRefreshed.accessToken,
+                        googleTokenExpiresAtMs = nativeRefreshed.expiresAtMs,
+                        googleAccountEmail = nativeRefreshed.accountEmail.ifBlank { it.googleAccountEmail }
+                    )
+                }
+                return nativeRefreshed.accessToken
+            }
+        }
+
+        // 3. Token is dead/rejected and could not be silently refreshed — clear stale state so UI stops lying
+        if (forceRefresh || !current.isAccessTokenFresh) {
+            if (cfg.googleAccessToken.isNotBlank()) {
+                updateConfig {
+                    it.copy(
+                        googleAccessToken = "",
+                        googleTokenExpiresAtMs = 0L
+                    )
+                }
+                _uiState.update {
+                    it.copy(googleAuthStatus = "Google session expired — tap Sign in with Google to reconnect.")
+                }
+            }
+            return ""
         }
         return current.accessToken
     }
@@ -2179,12 +2265,17 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val st = _uiState.value
         val bridgeReady = st.config.antigravityBridgeUrl.isNotBlank() &&
             st.config.antigravityBridgeToken.isNotBlank()
-        val token = resolveFreshGoogleAccessToken()
+        val token = resolveFreshGoogleAccessToken(forceRefresh = false)
+        val refreshFn: () -> String = { resolveFreshGoogleAccessToken(forceRefresh = true) }
         val q = "$query $dateHint".trim()
         val cal = deviceContextProvider.getUpcomingCalendarJson(daysAhead = 14)
         val notifs = deviceContextProvider.getRecentNotificationsJson(limit = 20)
-        val gmail = if (token.isNotBlank()) workspaceBridge.searchGmail(token, q.ifBlank { "in:inbox" }, 6) else null
-        val drive = if (token.isNotBlank() && query.isNotBlank()) workspaceBridge.searchGoogleDrive(token, query, 5) else null
+        val gmail = if (token.isNotBlank() || st.config.isGoogleConnected) {
+            workspaceBridge.searchGmail(token, q.ifBlank { "in:inbox" }, 6, onRefreshToken = refreshFn)
+        } else null
+        val drive = if ((token.isNotBlank() || st.config.isGoogleConnected) && query.isNotBlank()) {
+            workspaceBridge.searchGoogleDrive(token, query, 5, onRefreshToken = refreshFn)
+        } else null
         val tasksArr = org.json.JSONArray()
         st.tasks.filter { !it.completed }.forEach { t ->
             tasksArr.put(org.json.JSONObject().put("title", t.title).put("due", t.dueHint))
