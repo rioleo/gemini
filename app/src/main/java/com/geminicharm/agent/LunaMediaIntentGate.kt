@@ -10,6 +10,7 @@ package com.geminicharm.agent
 data class ResolvedMediaAttachment(
     val attachAudio: Boolean,
     val ambientAudioSeconds: Int,
+    val isSongAudio: Boolean = false,
     val attachPhoto: Boolean,
     val attachVideo: Boolean,
     val videoSeconds: Int
@@ -20,6 +21,16 @@ data class ResolvedMediaAttachment(
 
 object LunaMediaIntentGate {
 
+    private const val DEFAULT_SONG_SECONDS = 18
+    private const val RETRY_SONG_SECONDS = 24
+    private const val MIN_SONG_SECONDS = 15
+    private const val MAX_SONG_SECONDS = 28
+
+    private const val DEFAULT_NON_SONG_SECONDS = 5
+    private const val RETRY_NON_SONG_SECONDS = 8
+    private const val MIN_NON_SONG_SECONDS = 4
+    private const val MAX_NON_SONG_SECONDS = 10
+
     private val AUDIO_KEYWORDS = Regex(
         pattern = "\\b(" +
             "audio|sound|sounds|noise|noises|hear|hearing|heard|listen|listening|" +
@@ -27,7 +38,28 @@ object LunaMediaIntentGate {
             "rhythm|chord|chords|sing|singing|sang|hum|humming|whistle|whistling|" +
             "album|symphony|shazam|ringtone|chime|beep|beeping|siren|birdsong|" +
             "audio recording|voice recording|audio clip|music track|audio track|" +
-            "what's playing|what is playing|playing right now|who sings|what artist|what band" +
+            "what's playing|what is playing|playing right now|who sings|what artist|what band|" +
+            "chorus|verse|beat|guitar|piano|spotify|radio" +
+            ")\\b",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val SONG_OR_MUSIC_KEYWORDS = Regex(
+        pattern = "\\b(" +
+            "music|musical|song|songs|tune|tunes|melody|melodies|lyrics|lyric|" +
+            "rhythm|chord|chords|sing|singing|sang|hum|humming|whistle|whistling|" +
+            "album|symphony|shazam|music track|audio track|" +
+            "what's playing|what is playing|playing right now|who sings|what artist|what band|" +
+            "chorus|verse|beat|guitar|piano|spotify|radio" +
+            ")\\b",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val AUDIO_RETRY_OR_EXTEND_KEYWORDS = Regex(
+        pattern = "\\b(" +
+            "try again|listen again|re-listen|hear it|hear now|what about now|how about now|" +
+            "still playing|clearer|longer|too short|couldn't identify|could not identify|" +
+            "more of|listen longer|record longer|extended" +
             ")\\b",
         option = RegexOption.IGNORE_CASE
     )
@@ -60,6 +92,11 @@ object LunaMediaIntentGate {
         return AUDIO_KEYWORDS.containsMatchIn(text)
     }
 
+    fun mentionsSongIntent(text: String): Boolean {
+        if (text.isBlank()) return false
+        return SONG_OR_MUSIC_KEYWORDS.containsMatchIn(text)
+    }
+
     fun mentionsVideoIntent(text: String): Boolean {
         if (text.isBlank()) return false
         return VIDEO_KEYWORDS.containsMatchIn(text)
@@ -74,11 +111,18 @@ object LunaMediaIntentGate {
      * Resolves which media modalities should actually be captured and transmitted.
      * Even if the LLM sets includeAudio/includePhoto/includeVideo=true (or live vision is open),
      * media is suppressed unless the combined user message + delegated goal explicitly references
-     * that modality.
+     * that modality (or is an explicit retry/follow-up to a recent audio/song turn).
+     *
+     * Adapts ambient audio capture length by context:
+     * - Songs/music capture longer snippets (18-24s, up to 28s) so melodies/lyrics arrive intact.
+     * - Non-song sounds/noises capture shorter snippets (5-8s, up to 10s).
+     * Captured audio is then trimmed by [com.geminicharm.audio.AudioClipTrimmer] to strip
+     * leading/trailing silence and steady room noise.
      */
     fun resolve(
         userMessage: String,
         goal: String,
+        recentContext: String = "",
         requestedAudio: Boolean,
         requestedAmbientAudioSeconds: Int,
         requestedPhoto: Boolean,
@@ -88,14 +132,34 @@ object LunaMediaIntentGate {
     ): ResolvedMediaAttachment {
         val combined = "$userMessage $goal".trim()
         val explicitAudio = mentionsAudioIntent(combined)
+        val contextMentionsAudio = recentContext.isNotBlank() && mentionsAudioIntent(recentContext)
+        val isRetryFollowUp = contextMentionsAudio && AUDIO_RETRY_OR_EXTEND_KEYWORDS.containsMatchIn(combined)
         val explicitVideo = mentionsVideoIntent(combined)
         val explicitPhoto = mentionsPhotoIntent(combined)
 
-        val attachAudio = (requestedAudio || requestedAmbientAudioSeconds > 0 || explicitAudio) && explicitAudio
-        val ambientSec = if (attachAudio) {
-            requestedAmbientAudioSeconds.coerceIn(0, 12)
-        } else {
+        val attachAudio = (requestedAudio || requestedAmbientAudioSeconds > 0 || explicitAudio || isRetryFollowUp) &&
+            (explicitAudio || isRetryFollowUp)
+
+        val isSongAudio = attachAudio && (
+            mentionsSongIntent(combined) ||
+                (isRetryFollowUp && mentionsSongIntent(recentContext))
+            )
+
+        val ambientSec = if (!attachAudio) {
             0
+        } else {
+            val wantsLonger = AUDIO_RETRY_OR_EXTEND_KEYWORDS.containsMatchIn("$combined $recentContext")
+            if (isSongAudio) {
+                val baseSongSec = if (wantsLonger) RETRY_SONG_SECONDS else DEFAULT_SONG_SECONDS
+                maxOf(requestedAmbientAudioSeconds, baseSongSec).coerceIn(MIN_SONG_SECONDS, MAX_SONG_SECONDS)
+            } else {
+                val baseSoundSec = if (wantsLonger) RETRY_NON_SONG_SECONDS else DEFAULT_NON_SONG_SECONDS
+                if (requestedAmbientAudioSeconds > 0) {
+                    requestedAmbientAudioSeconds.coerceIn(MIN_NON_SONG_SECONDS, MAX_NON_SONG_SECONDS)
+                } else {
+                    baseSoundSec
+                }
+            }
         }
 
         val attachVideo = (requestedVideo || explicitVideo) && explicitVideo
@@ -104,6 +168,7 @@ object LunaMediaIntentGate {
         return ResolvedMediaAttachment(
             attachAudio = attachAudio,
             ambientAudioSeconds = ambientSec,
+            isSongAudio = isSongAudio,
             attachPhoto = attachPhoto,
             attachVideo = attachVideo,
             videoSeconds = requestedVideoSeconds.coerceIn(2, 10)

@@ -454,7 +454,7 @@ class CharmToolExecutor(
                         })
                         put("ambient_audio_seconds", JSONObject().apply {
                             put("type", "INTEGER")
-                            put("description", "Default 0. Set to 6 ONLY when include_audio=true and the user asks about a song, music, tune, or ambient sound currently playing so Luna records clean room audio.")
+                            put("description", "Default 0. When include_audio=true, set to 18-24 for songs/music/lyrics (longer capture) or 5-8 for short non-song sounds/noises; Luna also auto-adapts duration from conversation context and trims silence/noise.")
                         })
                         put("include_photo", JSONObject().apply {
                             put("type", "BOOLEAN")
@@ -1143,7 +1143,7 @@ class CharmToolExecutor(
                 val goal = args.optString("goal").trim()
                 val selfMod = args.optBoolean("self_modify", false)
                 val includeAudio = args.optBoolean("include_audio", false)
-                val ambientAudioSec = args.optInt("ambient_audio_seconds", 0).coerceIn(0, 12)
+                val ambientAudioSec = args.optInt("ambient_audio_seconds", 0).coerceIn(0, 30)
                 val includePhoto = args.optBoolean("include_photo", false)
                 val includeVideo = args.optBoolean("include_video", false)
                 val videoSeconds = args.optInt("video_seconds", 5).coerceIn(2, 10)

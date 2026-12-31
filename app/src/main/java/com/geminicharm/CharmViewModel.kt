@@ -1784,6 +1784,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val mediaPlan = LunaMediaIntentGate.resolve(
             userMessage = verbatimUser,
             goal = goal,
+            recentContext = recentCtx,
             requestedAudio = includeAudio,
             requestedAmbientAudioSeconds = ambientAudioSeconds,
             requestedPhoto = includePhoto,
@@ -1792,7 +1793,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             hasLiveCameraOpen = isVisionOpen
         )
         val initialPttAudioWav = if (mediaPlan.attachAudio && audioEngine.hasRecentAudio()) {
-            audioEngine.snapshotRecentAudioWav()
+            audioEngine.snapshotRecentAudioWav(isSong = mediaPlan.isSongAudio)
         } else null
         val freshCameraFrames = if (mediaPlan.attachPhoto || mediaPlan.attachVideo) {
             snapshotRecentCameraFrames(withinMs = 15_000L)
@@ -1815,17 +1816,28 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 // Pause Luna's own speaker briefly so the room song/sound is recorded cleanly
                 audioEngine.interruptPlayback()
+                val audioKind = if (mediaPlan.isSongAudio) "song" else "audio"
                 _uiState.update {
                     it.copy(
                         isBridgeBusy = true,
                         mood = AvatarMood.LISTENING,
-                        bridgeStatus = "Listening to ambient audio (${clampedAmbientSec}s)..."
+                        bridgeStatus = "Listening to $audioKind (${clampedAmbientSec}s)..."
                     )
                 }
-                showBanner("Listening (${clampedAmbientSec}s) for Antigravity...")
-                val ambientWav = audioEngine.recordAmbientAudioWav(clampedAmbientSec * 1000L)
-                if (ambientWav != null) {
-                    audioWavBytes = ambientWav
+                showBanner("Listening (${clampedAmbientSec}s $audioKind) for Antigravity...")
+                val ambientCapture = audioEngine.recordAmbientAudio(
+                    durationMs = clampedAmbientSec * 1000L,
+                    isSong = mediaPlan.isSongAudio
+                )
+                if (ambientCapture != null) {
+                    audioWavBytes = ambientCapture.wavBytes
+                    if (ambientCapture.wasTrimmed) {
+                        val origSec = String.format("%.1f", ambientCapture.originalDurationMs / 1000f)
+                        val trimSec = String.format("%.1f", ambientCapture.trimmedDurationMs / 1000f)
+                        _uiState.update {
+                            it.copy(bridgeStatus = "Trimmed silence/noise (${origSec}s -> ${trimSec}s)...")
+                        }
+                    }
                 }
             }
 

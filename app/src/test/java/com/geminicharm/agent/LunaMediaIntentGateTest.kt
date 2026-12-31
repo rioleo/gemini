@@ -42,7 +42,7 @@ class LunaMediaIntentGateTest {
     }
 
     @Test
-    fun attachesOnlyAudioWhenUserAsksAboutSongOrMusicOrHearing() {
+    fun capturesLongerAudioForSongsAndShorterAudioForNonSongSounds() {
         val songPlan = LunaMediaIntentGate.resolve(
             userMessage = "What's this song?",
             goal = "Identify the song currently playing",
@@ -54,7 +54,8 @@ class LunaMediaIntentGateTest {
             hasLiveCameraOpen = true
         )
         assertTrue(songPlan.attachAudio)
-        assertEquals(6, songPlan.ambientAudioSeconds)
+        assertTrue(songPlan.isSongAudio)
+        assertEquals(18, songPlan.ambientAudioSeconds)
         assertFalse(songPlan.attachPhoto)
         assertFalse(songPlan.attachVideo)
 
@@ -69,8 +70,59 @@ class LunaMediaIntentGateTest {
             hasLiveCameraOpen = false
         )
         assertTrue(tunePlan.attachAudio)
+        assertTrue(tunePlan.isSongAudio)
+        assertEquals(18, tunePlan.ambientAudioSeconds)
         assertFalse(tunePlan.attachPhoto)
         assertFalse(tunePlan.attachVideo)
+
+        val soundPlan = LunaMediaIntentGate.resolve(
+            userMessage = "What is that beeping sound in the kitchen?",
+            goal = "Identify the short beeping sound",
+            requestedAudio = true,
+            requestedAmbientAudioSeconds = 0,
+            requestedPhoto = false,
+            requestedVideo = false,
+            requestedVideoSeconds = 5,
+            hasLiveCameraOpen = false
+        )
+        assertTrue(soundPlan.attachAudio)
+        assertFalse(soundPlan.isSongAudio)
+        assertEquals(5, soundPlan.ambientAudioSeconds)
+    }
+
+    @Test
+    fun extendsSongCaptureWhenConversationContextIndicatesRetryOrTooShort() {
+        val retryPlan = LunaMediaIntentGate.resolve(
+            userMessage = "Try again now",
+            goal = "Listen again and identify the playing track",
+            recentContext = "U: What's the song?\nL: The recording was too short and muffled to identify.",
+            requestedAudio = true,
+            requestedAmbientAudioSeconds = 0,
+            requestedPhoto = false,
+            requestedVideo = false,
+            requestedVideoSeconds = 5,
+            hasLiveCameraOpen = false
+        )
+        assertTrue(retryPlan.attachAudio)
+        assertTrue(retryPlan.isSongAudio)
+        assertEquals(24, retryPlan.ambientAudioSeconds)
+    }
+
+    @Test
+    fun doesNotAttachAudioForUnrelatedTurnEvenIfRecentContextMentionedSong() {
+        val unrelatedPlan = LunaMediaIntentGate.resolve(
+            userMessage = "Check my Thursday calendar",
+            goal = "Check Thursday events",
+            recentContext = "U: What's the song?\nL: The recording was too short.",
+            requestedAudio = true,
+            requestedAmbientAudioSeconds = 6,
+            requestedPhoto = false,
+            requestedVideo = false,
+            requestedVideoSeconds = 5,
+            hasLiveCameraOpen = false
+        )
+        assertFalse(unrelatedPlan.attachAudio)
+        assertEquals(0, unrelatedPlan.ambientAudioSeconds)
     }
 
     @Test

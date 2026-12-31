@@ -322,11 +322,10 @@ class CharmAudioEngine(
     }
 
     /**
-     * Exports the most recent PTT microphone recording (up to 20s) as a standard RIFF/WAVE
-     * 16 kHz 16-bit mono audio file suitable for song identification, speech analysis, or
-     * direct inspection by Antigravity.
+     * Exports the most recent PTT microphone recording (up to 28s) as a standard RIFF/WAVE
+     * 16 kHz 16-bit mono audio file with leading/trailing silence & noise trimmed.
      */
-    fun snapshotRecentAudioWav(): ByteArray? {
+    fun snapshotRecentAudioWav(isSong: Boolean = false): ByteArray? {
         val pcm: ByteArray = synchronized(recentPcmLock) {
             if (recentPcmTotalBytes < (INPUT_SAMPLE_RATE * 2 * 3) / 10) return null
             val out = ByteArray(recentPcmTotalBytes)
@@ -337,7 +336,8 @@ class CharmAudioEngine(
             }
             out
         }
-        return encodePcm16MonoToWav(pcm, INPUT_SAMPLE_RATE)
+        val trimmed = AudioClipTrimmer.trimPcm16Mono(pcm, INPUT_SAMPLE_RATE, isSong = isSong)
+        return encodePcm16MonoToWav(trimmed.pcmBytes, INPUT_SAMPLE_RATE)
     }
 
     private fun encodePcm16MonoToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
@@ -381,42 +381,49 @@ class CharmAudioEngine(
         return wav
     }
 
-    /**
-     * Records a clean, uninterrupted ambient room audio clip (e.g. 6s of a song playing nearby)
-     * directly from the hardware microphone with NO noise suppression so music/melody/lyrics
-     * arrive intact at Antigravity even after a quick "what's this song?" PTT tap.
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun recordAmbientAudioWav(durationMs: Long = 6_000L): ByteArray? =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            val clampedMs = durationMs.coerceIn(2_000L, 12_000L)
-            val minBuf = AudioRecord.getMinBufferSize(
-                INPUT_SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            val bufferSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
-            val record = runCatching {
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    INPUT_SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize
-                )
-            }.getOrNull() ?: return@withContext null
+    data class AmbientAudioCapture(
+        val wavBytes: ByteArray,
+        val originalDurationMs: Long,
+        val trimmedDurationMs: Long,
+        val wasTrimmed: Boolean
+    )
 
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                record.release()
-                return@withContext null
+    /**
+     * Records a clean, uninterrupted ambient room audio clip (e.g. 18-24s of a song playing
+     * nearby, or 5-8s for shorter non-song sounds) using raw unprocessed mic input when
+     * supported so melodies/lyrics aren't muffled, waits out any speaker echo tail, and trims
+     * leading/trailing silence and steady room noise before encoding to WAV.
+     */
+    suspend fun recordAmbientAudio(
+        durationMs: Long = 6_000L,
+        isSong: Boolean = false
+    ): AmbientAudioCapture? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val clampedMs = durationMs.coerceIn(2_000L, 30_000L)
+
+            // Wait briefly if PTT recording is winding down so we don't abort early or collide on the mic
+            var waitRecording = 0
+            while (isRecording && waitRecording < 7) {
+                kotlinx.coroutines.delay(50L)
+                waitRecording++
+            }
+            if (isRecording) return@withContext null
+
+            // Let Luna's own speaker reverb tail decay before capturing ambient audio on speakerphone
+            if (!isUsingHeadsetOrEarbuds && lastPlaybackEndMs > 0L) {
+                val sincePlayback = System.currentTimeMillis() - lastPlaybackEndMs
+                if (sincePlayback in 0L until SPEAKER_ECHO_TAIL_MS) {
+                    kotlinx.coroutines.delay((SPEAKER_ECHO_TAIL_MS - sincePlayback).coerceAtMost(SPEAKER_ECHO_TAIL_MS))
+                }
             }
 
+            val record = openAmbientAudioRecord() ?: return@withContext null
             val targetBytes = ((INPUT_SAMPLE_RATE * 2L * clampedMs) / 1000L).toInt()
             val out = java.io.ByteArrayOutputStream(targetBytes)
             val buf = ByteArray(CHUNK_BYTES)
             try {
                 record.startRecording()
-                val deadline = System.currentTimeMillis() + clampedMs + 400L
+                val deadline = System.currentTimeMillis() + clampedMs + 600L
                 while (out.size() < targetBytes && System.currentTimeMillis() < deadline && !isRecording) {
                     val read = record.read(buf, 0, minOf(buf.size, targetBytes - out.size()))
                     if (read > 0) {
@@ -433,8 +440,57 @@ class CharmAudioEngine(
             }
             val pcm = out.toByteArray()
             if (pcm.size < (INPUT_SAMPLE_RATE * 2 * 4) / 10) return@withContext null
-            encodePcm16MonoToWav(pcm, INPUT_SAMPLE_RATE)
+            val trimmed = AudioClipTrimmer.trimPcm16Mono(pcm, INPUT_SAMPLE_RATE, isSong = isSong)
+            Log.d(
+                TAG,
+                "Ambient audio captured: isSong=$isSong origMs=${trimmed.originalDurationMs} " +
+                    "trimmedMs=${trimmed.trimmedDurationMs} wasTrimmed=${trimmed.wasTrimmed}"
+            )
+            AmbientAudioCapture(
+                wavBytes = encodePcm16MonoToWav(trimmed.pcmBytes, INPUT_SAMPLE_RATE),
+                originalDurationMs = trimmed.originalDurationMs,
+                trimmedDurationMs = trimmed.trimmedDurationMs,
+                wasTrimmed = trimmed.wasTrimmed
+            )
         }
+
+    suspend fun recordAmbientAudioWav(durationMs: Long = 6_000L, isSong: Boolean = false): ByteArray? =
+        recordAmbientAudio(durationMs = durationMs, isSong = isSong)?.wavBytes
+
+    @SuppressLint("MissingPermission")
+    private fun openAmbientAudioRecord(): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            INPUT_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufferSize = maxOf(minBuf * 2, CHUNK_BYTES * 2)
+        val supportsUnprocessed = audioManager.getProperty(
+            AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED
+        ) == "true"
+        val sources = if (supportsUnprocessed) {
+            listOf(MediaRecorder.AudioSource.UNPROCESSED, MediaRecorder.AudioSource.MIC)
+        } else {
+            listOf(MediaRecorder.AudioSource.MIC)
+        }
+        for (source in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    source,
+                    INPUT_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            }.getOrNull() ?: continue
+            if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                Log.d(TAG, "Ambient AudioRecord initialized with source=$source")
+                return candidate
+            }
+            candidate.release()
+        }
+        return null
+    }
 
     fun release() {
         stopRecording()
@@ -462,7 +518,7 @@ class CharmAudioEngine(
         const val INPUT_SAMPLE_RATE = 16_000
         const val OUTPUT_SAMPLE_RATE = 24_000
         private const val CHUNK_BYTES = 3200 // 100 ms of 16 kHz 16-bit mono PCM
-        private const val MAX_RECENT_PCM_BYTES = INPUT_SAMPLE_RATE * 2 * 20 // 20s rolling audio clip (~640 KB)
+        private const val MAX_RECENT_PCM_BYTES = INPUT_SAMPLE_RATE * 2 * 28 // 28s rolling audio clip (~896 KB)
         const val SPEAKER_ECHO_TAIL_MS = 450L
     }
 }
