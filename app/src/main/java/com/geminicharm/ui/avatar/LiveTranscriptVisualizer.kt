@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -42,7 +41,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.geminicharm.AudioLevelState
@@ -58,8 +56,7 @@ private val SPEAKER_ACCENT = Color(0xFF3BF0C5)
 
 /**
  * Dual-channel live demo HUD displaying both the Speaker ("YOU") and Luna transcripts
- * side-by-side vertically, each paired with an isolated real-time acoustic bar visualizer
- * and live semantic context badge.
+ * side-by-side vertically, each paired with an isolated real-time acoustic bar visualizer.
  */
 @Composable
 fun LiveTranscriptVisualizer(
@@ -71,7 +68,6 @@ fun LiveTranscriptVisualizer(
     liveState: LiveConnectionState,
     isPttHeld: Boolean,
     isModelSpeaking: Boolean,
-    starFieldContext: StarFieldContext,
     audioLevelsFlow: StateFlow<AudioLevelState>,
     modifier: Modifier = Modifier
 ) {
@@ -82,8 +78,6 @@ fun LiveTranscriptVisualizer(
         isThinking -> palette.secondary.copy(alpha = 0.42f)
         else -> Color(0xFF232B44).copy(alpha = 0.85f)
     }
-
-    val semanticChip = semanticBadgeSpec(starFieldContext, mood, palette)
 
     Column(
         modifier = modifier
@@ -109,8 +103,6 @@ fun LiveTranscriptVisualizer(
                 else -> "Ready for next turn"
             },
             maxTextHeightDp = 54,
-            badgeText = null,
-            badgeColor = null,
             audioLevelsFlow = audioLevelsFlow,
             isInputChannel = true
         )
@@ -130,12 +122,10 @@ fun LiveTranscriptVisualizer(
             placeholder = when {
                 liveState == LiveConnectionState.CONNECTING -> "Connecting to Gemini Live…"
                 isThinking -> "Thinking…"
-                speakerTranscript.isBlank() -> "Luna's live response & mood will appear here"
+                speakerTranscript.isBlank() -> "Luna's live response will appear here"
                 else -> "Standing by"
             },
             maxTextHeightDp = 72,
-            badgeText = semanticChip.first,
-            badgeColor = semanticChip.second,
             audioLevelsFlow = audioLevelsFlow,
             isInputChannel = false
         )
@@ -151,8 +141,6 @@ private fun TranscriptChannelRow(
     transcript: String,
     placeholder: String,
     maxTextHeightDp: Int,
-    badgeText: String?,
-    badgeColor: Color?,
     audioLevelsFlow: StateFlow<AudioLevelState>,
     isInputChannel: Boolean
 ) {
@@ -189,23 +177,6 @@ private fun TranscriptChannelRow(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.1.sp
                 )
-                if (badgeText != null && badgeColor != null) {
-                    Spacer(Modifier.width(2.dp))
-                    Text(
-                        text = badgeText,
-                        color = badgeColor,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(badgeColor.copy(alpha = 0.14f))
-                            .border(0.6.dp, badgeColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 6.dp, vertical = 1.dp)
-                    )
-                }
             }
 
             // Isolated high-frequency waveform strip (30Hz emissions recompose only this bar canvas)
@@ -296,29 +267,6 @@ private fun ChannelAudioBars(
                 size = Size(barWidth, barH),
                 cornerRadius = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
             )
-        }
-    }
-}
-
-private fun semanticBadgeSpec(
-    context: StarFieldContext,
-    mood: AvatarMood,
-    palette: AvatarPalette
-): Pair<String, Color> {
-    return when (context.topic) {
-        ConversationTopic.ANALYTICAL_CODE -> "ANALYTICAL" to Color(0xFF5CEFFF)
-        ConversationTopic.CREATIVE_POETIC -> "CREATIVE" to Color(0xFFD28CFF)
-        ConversationTopic.PLANNING_WORKSPACE -> "PLANNING" to Color(0xFFFFD88A)
-        ConversationTopic.EMPATHETIC_PERSONAL -> "WARM" to Color(0xFFFF9BB8)
-        ConversationTopic.URGENT_ALERT -> "ALERT" to Color(0xFFFF7B6B)
-        ConversationTopic.AGENTIC_FLOW -> "AGENT" to Color(0xFF6EFFD0)
-        ConversationTopic.AMBIENT -> when {
-            context.valence > 0.32f -> "POSITIVE" to Color(0xFFFFDF9E)
-            context.valence < -0.32f -> "TENSE" to Color(0xFFFF8A93)
-            context.curiosity > 0.48f -> "CURIOUS" to Color(0xFF8BE9FD)
-            mood == AvatarMood.THINKING -> "THINKING" to palette.secondary
-            mood == AvatarMood.LISTENING -> "LISTENING" to SPEAKER_ACCENT
-            else -> "CALM" to palette.core
         }
     }
 }
