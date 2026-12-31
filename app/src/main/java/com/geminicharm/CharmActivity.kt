@@ -784,7 +784,7 @@ private fun CharmMainStage(
             motionFlow = motionFlow,
             audioLevelsFlow = audioLevelsFlow,
             faceGazeFlow = faceGazeFlow,
-            centerYFraction = if (showTranscriptVisualizer) 0.34f else 0.43f,
+            centerYFraction = if (showTranscriptVisualizer) 0.27f else 0.43f,
             onPetAvatar = onPetAvatar,
             onDoubleTapVision = onToggleVision
         )
@@ -954,6 +954,7 @@ private fun CharmMainStage(
         }
 
         // Bottom HUD: Dual Speaker/Luna Transcript Visualizer + PTT status + Hold-to-Talk Mic
+        val transcriptLiftDp = with(LocalDensity.current) { 100f.toDp() }
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -977,7 +978,8 @@ private fun CharmMainStage(
                     liveState = state.liveState,
                     isPttHeld = state.isPttHeld,
                     isModelSpeaking = state.isModelSpeaking,
-                    audioLevelsFlow = audioLevelsFlow
+                    audioLevelsFlow = audioLevelsFlow,
+                    modifier = Modifier.padding(bottom = transcriptLiftDp)
                 )
             }
 

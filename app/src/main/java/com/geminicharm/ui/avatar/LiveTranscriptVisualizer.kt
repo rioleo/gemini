@@ -82,13 +82,13 @@ fun LiveTranscriptVisualizer(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .widthIn(max = 460.dp)
-            .clip(RoundedCornerShape(20.dp))
+            .widthIn(max = 920.dp)
+            .clip(RoundedCornerShape(28.dp))
             .background(Color(0xFF0A0D16).copy(alpha = 0.82f))
-            .border(1.dp, borderColor, RoundedCornerShape(20.dp))
+            .border(1.5.dp, borderColor, RoundedCornerShape(28.dp))
             .animateContentSize(animationSpec = tween(220, easing = FastOutSlowInEasing))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 22.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Channel 1: Speaker ("YOU")
         TranscriptChannelRow(
@@ -102,7 +102,7 @@ fun LiveTranscriptVisualizer(
                 lunaTranscript.isBlank() -> "Hold mic to speak — live transcript appears here"
                 else -> "Ready for next turn"
             },
-            maxTextHeightDp = 54,
+            maxTextHeightDp = 108,
             audioLevelsFlow = audioLevelsFlow,
             isInputChannel = true
         )
@@ -125,7 +125,7 @@ fun LiveTranscriptVisualizer(
                 speakerTranscript.isBlank() -> "Luna's live response will appear here"
                 else -> "Standing by"
             },
-            maxTextHeightDp = 72,
+            maxTextHeightDp = 144,
             audioLevelsFlow = audioLevelsFlow,
             isInputChannel = false
         )
@@ -151,7 +151,7 @@ private fun TranscriptChannelRow(
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -159,11 +159,11 @@ private fun TranscriptChannelRow(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(12.dp)
                         .clip(CircleShape)
                         .background(
                             if (isActive || isPulsing) accentColor
@@ -173,9 +173,9 @@ private fun TranscriptChannelRow(
                 Text(
                     text = label,
                     color = if (isActive || isPulsing) accentColor else Color(0xFF94A1C2),
-                    fontSize = 10.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.1.sp
+                    letterSpacing = 2.0.sp
                 )
             }
 
@@ -193,14 +193,14 @@ private fun TranscriptChannelRow(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 18.dp, max = maxTextHeightDp.dp)
+                .heightIn(min = 36.dp, max = maxTextHeightDp.dp)
                 .verticalScroll(scrollState)
         ) {
             Text(
                 text = if (hasText) transcript else placeholder,
                 color = if (hasText) Color.White.copy(alpha = 0.94f) else Color(0xFF6B7694),
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
+                fontSize = 26.sp,
+                lineHeight = 36.sp,
                 fontWeight = if (hasText) FontWeight.Normal else FontWeight.Medium,
                 fontStyle = if (hasText) FontStyle.Normal else FontStyle.Italic
             )
@@ -236,12 +236,12 @@ private fun ChannelAudioBars(
 
     Canvas(
         modifier = Modifier
-            .width(56.dp)
-            .height(14.dp)
+            .width(112.dp)
+            .height(28.dp)
     ) {
         val barCount = 9
         val spacing = size.width / barCount
-        val barWidth = (spacing * 0.52f).coerceAtLeast(2.2f)
+        val barWidth = (spacing * 0.52f).coerceAtLeast(4f)
         val centerY = size.height * 0.5f
 
         for (i in 0 until barCount) {
@@ -254,7 +254,7 @@ private fun ChannelAudioBars(
                 isPulsing -> (0.18f + 0.36f * abs(sin(wavePhase + i * 0.55f))).coerceIn(0.15f, 0.65f)
                 else -> 0.14f
             }
-            val barH = (size.height * level * envelope).coerceAtLeast(2.6f)
+            val barH = (size.height * level * envelope).coerceAtLeast(4.5f)
             val x = i * spacing + (spacing - barWidth) * 0.5f
             val alpha = when {
                 isActive -> 0.55f + 0.45f * level
