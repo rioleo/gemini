@@ -534,7 +534,7 @@ class CharmToolExecutor(
                 put("name", "delegate_to_antigravity")
                 put(
                     "description",
-                    "Delegate any heavy task, song/audio identification, photo/video analysis, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message. TOKEN EFFICIENCY: Only set include_audio, include_photo, or include_video to true when the user explicitly mentions audio/music/tune/hearing, photo/seeing/looking, or video/clips—leave all three false for text/calendar/email/coding tasks."
+                    "Delegate ANY app self-modification (UI layout, font/transcript size, colors, starfield animations, new buttons, gestures, hardware skills, behavior rules — set self_modify=true) OR any heavy task, song/audio identification, photo/video analysis, or Workspace/MCP/browser workflow to the owner's remote Antigravity host. NEVER say 'I cannot' for a safe change to Luna's UI or capabilities—delegate it here with self_modify=true! NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message. TOKEN EFFICIENCY: Only set include_audio, include_photo, or include_video to true when the user explicitly mentions audio/music/tune/hearing, photo/seeing/looking, or video/clips—leave all three false for text/calendar/email/coding/UI tasks."
                 )
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
@@ -545,7 +545,7 @@ class CharmToolExecutor(
                         })
                         put("self_modify", JSONObject().apply {
                             put("type", "BOOLEAN")
-                            put("description", "True when asking Antigravity to edit, fix, redesign, or rebuild the Gemini Luna Android app itself.")
+                            put("description", "True whenever the user asks to change, resize, move, restyle, fix, add features/buttons/gestures/capabilities to, or rebuild the Gemini Luna Android app itself.")
                         })
                         put("include_audio", JSONObject().apply {
                             put("type", "BOOLEAN")

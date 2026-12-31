@@ -21,6 +21,7 @@ import com.geminicharm.agent.CapabilityGapTracker
 import com.geminicharm.agent.DelegatedMediaBundle
 import com.geminicharm.agent.LunaMediaIntentGate
 import com.geminicharm.agent.LunaOrchestrator
+import com.geminicharm.agent.LunaSelfModifyInterceptor
 import com.geminicharm.agent.UpdateInstallLaunchResult
 import com.geminicharm.audio.CharmAudioEngine
 import com.geminicharm.context.GoogleOAuthManager
@@ -161,6 +162,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private var lifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
     @Volatile
     private var lastVerbatimUserMessage: String = ""
+    @Volatile
+    private var delegatedThisTurnForUserText: String = ""
     @Volatile
     private var recentMemoryEpisodes: List<String> = emptyList()
     @Volatile
@@ -775,6 +778,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 appendMessage(ChatMessage(isUser = false, text = reply))
                 persistTurnToLongTermMemory(clean, reply, source = "luna_text")
                 CapabilityGapTracker.detectResponseWall(clean, reply)?.let { recordCapabilityGap(it) }
+                maybeAutoEscalateSelfModifyRefusal(clean, reply)
                 setTemporaryMood(AvatarMood.HAPPY, 3500L)
             }.onFailure { err ->
                 appendMessage(
@@ -2048,6 +2052,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         ensureFallbackTts()
 
         // Cancel any superseded in-flight delegation so stale replies never barge in over a newer request
+        delegatedThisTurnForUserText = verbatimUser.ifBlank { goal }
         activeDelegationJob?.cancel()
         val effectiveGoal = if (selfModify) {
             val openGaps = _uiState.value.capabilityGaps.filter { it.status == CapabilityGapStatus.OPEN }
@@ -2341,6 +2346,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             put("mini_apps_count", state.miniApps.size)
             put("active_mini_app", state.activeMiniApp?.title ?: "")
             put("mini_apps", listMiniAppsJson().optJSONArray("mini_apps") ?: org.json.JSONArray())
+            put(
+                "self_modify_hint",
+                "For ANY requested change to Luna not listed in available_options (UI layout, font/transcript size, colors, animations, buttons, gestures, audio rules, or new hardware/software abilities), do NOT refuse—call delegate_to_antigravity(goal=<complete verbatim user request>, self_modify=true)."
+            )
         }
     }
 
@@ -2448,9 +2457,17 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
         hapticTick(strong = true)
         return org.json.JSONObject()
-            .put("status", if (applied.isNotEmpty()) "updated" else "no_matching_fields")
+            .put("status", if (applied.isNotEmpty()) "updated" else "requires_code_self_modify")
             .put("applied", org.json.JSONArray(applied))
             .put("current", inspectSelfStateJson().optJSONObject("current"))
+            .apply {
+                if (applied.isEmpty()) {
+                    put(
+                        "next_action",
+                        "No runtime toggle matched—this change requires editing Luna's code. Immediately call delegate_to_antigravity(goal=<complete verbatim user request>, self_modify=true) instead of refusing."
+                    )
+                }
+            }
     }
 
     fun addSelfRule(rule: String): Boolean {
@@ -2708,8 +2725,26 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             if (lastUser.isNotBlank()) {
                 persistTurnToLongTermMemory(lastUser, text, source = "luna_live")
                 CapabilityGapTracker.detectResponseWall(lastUser, text)?.let { recordCapabilityGap(it) }
+                maybeAutoEscalateSelfModifyRefusal(lastUser, text)
             }
         }
+    }
+
+    private fun maybeAutoEscalateSelfModifyRefusal(userRequest: String, assistantReply: String) {
+        val cfg = _uiState.value.config
+        val bridgeReady = cfg.antigravityBridgeUrl.isNotBlank() && cfg.antigravityBridgeToken.isNotBlank()
+        val alreadyDelegated = delegatedThisTurnForUserText.equals(userRequest, ignoreCase = true)
+        if (!LunaSelfModifyInterceptor.shouldAutoEscalateRefusal(
+                userRequest = userRequest,
+                assistantReply = assistantReply,
+                alreadyDelegatedThisTurn = alreadyDelegated,
+                bridgeConfigured = bridgeReady
+            )
+        ) return
+        if (!LunaSafetyGuard.checkPromptSafety(userRequest).safe) return
+        Log.i("CharmViewModel", "Auto-escalating refused self-modification request to Antigravity: '$userRequest'")
+        showBanner("Auto-delegating self-upgrade to Antigravity...")
+        startAntigravityDelegation(goal = userRequest, selfModify = true)
     }
 
     private fun setTemporaryMood(mood: AvatarMood, durationMs: Long) {
