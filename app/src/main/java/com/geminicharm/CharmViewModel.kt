@@ -18,6 +18,7 @@ import androidx.lifecycle.viewModelScope
 import com.geminicharm.agent.AntigravityBridgeClient
 import com.geminicharm.agent.BridgeHealth
 import com.geminicharm.agent.DelegatedMediaBundle
+import com.geminicharm.agent.LunaMediaIntentGate
 import com.geminicharm.agent.LunaOrchestrator
 import com.geminicharm.agent.UpdateInstallLaunchResult
 import com.geminicharm.audio.CharmAudioEngine
@@ -1468,7 +1469,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private fun startAntigravityDelegation(
         goal: String,
         selfModify: Boolean,
-        includeAudio: Boolean = true,
+        includeAudio: Boolean = false,
         ambientAudioSeconds: Int = 0,
         includePhoto: Boolean = false,
         includeVideo: Boolean = false,
@@ -1481,29 +1482,42 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 .put("message", "Antigravity Bridge is not configured yet. Add the Bridge URL and Token in Settings.")
         }
 
-        // Capture full verbatim user message, recent context, rolling audio WAV, and any fresh live camera frames
-        // synchronously BEFORE launching background coroutine so subsequent turns can't overwrite them.
+        // Capture full verbatim user message & recent context synchronously BEFORE launching coroutine.
+        // Gate all media attachments strictly on explicit audio/photo/video/seeing/hearing intent so we
+        // never waste tokens or bandwidth on plain text/calendar/coding requests.
         val verbatimUser = captureVerbatimUserMessage()
         val recentCtx = buildRecentConversationContext()
-        val initialPttAudioWav = if (includeAudio && audioEngine.hasRecentAudio()) {
+        val isVisionOpen = _uiState.value.cameraVisionEnabled
+        val mediaPlan = LunaMediaIntentGate.resolve(
+            userMessage = verbatimUser,
+            goal = goal,
+            requestedAudio = includeAudio,
+            requestedAmbientAudioSeconds = ambientAudioSeconds,
+            requestedPhoto = includePhoto,
+            requestedVideo = includeVideo,
+            requestedVideoSeconds = videoSeconds,
+            hasLiveCameraOpen = isVisionOpen
+        )
+        val initialPttAudioWav = if (mediaPlan.attachAudio && audioEngine.hasRecentAudio()) {
             audioEngine.snapshotRecentAudioWav()
         } else null
-        val freshCameraFrames = snapshotRecentCameraFrames(withinMs = 15_000L)
-        val isVisionOpen = _uiState.value.cameraVisionEnabled
+        val freshCameraFrames = if (mediaPlan.attachPhoto || mediaPlan.attachVideo) {
+            snapshotRecentCameraFrames(withinMs = 15_000L)
+        } else emptyList()
         val useFront = _uiState.value.useFrontCamera
-        val clampedAmbientSec = ambientAudioSeconds.coerceIn(0, 12)
-        val clampedVideoSec = videoSeconds.coerceIn(2, 10)
+        val clampedAmbientSec = mediaPlan.ambientAudioSeconds
+        val clampedVideoSec = mediaPlan.videoSeconds
         ensureFallbackTts()
 
         viewModelScope.launch {
             var audioWavBytes: ByteArray? = initialPttAudioWav
-            var photoBytes: ByteArray? = freshCameraFrames.lastOrNull()
+            var photoBytes: ByteArray? = if (mediaPlan.attachPhoto) freshCameraFrames.lastOrNull() else null
             var videoMp4Bytes: ByteArray? = null
             var videoFrames: List<ByteArray> = emptyList()
             val owner = lifecycleOwnerRef?.get()
             val app = getApplication<Application>()
 
-            if (includeAudio && clampedAmbientSec > 0 && !includeVideo &&
+            if (mediaPlan.attachAudio && clampedAmbientSec > 0 && !mediaPlan.attachVideo &&
                 LunaCameraCapture.hasAudioPermission(app)
             ) {
                 // Pause Luna's own speaker briefly so the room song/sound is recorded cleanly
@@ -1522,7 +1536,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            if (includeVideo) {
+            if (mediaPlan.attachVideo) {
                 if (isVisionOpen && freshCameraFrames.size >= 3) {
                     // CameraVisionOverlay already owns the camera; send rolling chronological 1-FPS frames + audio
                     videoFrames = freshCameraFrames
@@ -1554,7 +1568,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (freshCameraFrames.isNotEmpty()) {
                     videoFrames = freshCameraFrames
                 }
-            } else if (includePhoto && photoBytes == null && !isVisionOpen &&
+            } else if (mediaPlan.attachPhoto && photoBytes == null && !isVisionOpen &&
                 owner != null && LunaCameraCapture.hasCameraPermission(app)
             ) {
                 _uiState.update {
@@ -1650,10 +1664,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             .put("self_modify", selfModify)
             .put("goal", goal)
             .put("verbatim_user_message", verbatimUser)
-            .put("attaching_audio", initialPttAudioWav != null || clampedAmbientSec > 0)
+            .put("attaching_audio", mediaPlan.attachAudio && (initialPttAudioWav != null || clampedAmbientSec > 0))
             .put("ambient_audio_seconds", clampedAmbientSec)
-            .put("attaching_photo", includePhoto || freshCameraFrames.isNotEmpty())
-            .put("attaching_video", includeVideo)
+            .put("attaching_photo", mediaPlan.attachPhoto)
+            .put("attaching_video", mediaPlan.attachVideo)
     }
 
     fun applyBridgeFromDebugIntent(url: String?, token: String?) {

@@ -414,7 +414,7 @@ class CharmToolExecutor(
                 put("name", "delegate_to_antigravity")
                 put(
                     "description",
-                    "Delegate any heavy task, song/audio identification, photo/video analysis, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message. Supports attaching raw microphone WAV audio (on by default so songs/ambient audio reach Antigravity), a camera photo (include_photo=true), and a short MP4 video clip / rolling camera frames (include_video=true)."
+                    "Delegate any heavy task, song/audio identification, photo/video analysis, Workspace/MCP/browser workflow, OR real code self-fix / self-upgrade (set self_modify=true) to the owner's remote Antigravity host. NEVER truncate, abbreviate, or paraphrase the user's request—pass their complete, verbatim message. TOKEN EFFICIENCY: Only set include_audio, include_photo, or include_video to true when the user explicitly mentions audio/music/tune/hearing, photo/seeing/looking, or video/clips—leave all three false for text/calendar/email/coding tasks."
                 )
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
@@ -429,23 +429,23 @@ class CharmToolExecutor(
                         })
                         put("include_audio", JSONObject().apply {
                             put("type", "BOOLEAN")
-                            put("description", "Attach the raw WAV microphone recording from the user's turn (default true — essential for song identification like 'what is this song?', music, accents, or ambient sounds).")
+                            put("description", "Default FALSE. Set true ONLY when the user explicitly asks about hearing/audio/music/song/tune/sound/voice (e.g. 'what is this song?', 'what sound is that?'). Leave false for normal requests to save tokens.")
                         })
                         put("ambient_audio_seconds", JSONObject().apply {
                             put("type", "INTEGER")
-                            put("description", "Optional extra seconds (0-12, default 0) to record clean uninterrupted ambient room audio AFTER the user stops speaking — set to 6 when the user asks 'what is this song?' or 'what is that sound?' so Antigravity hears clean music without voice talking over it.")
+                            put("description", "Default 0. Set to 6 ONLY when include_audio=true and the user asks about a song, music, tune, or ambient sound currently playing so Luna records clean room audio.")
                         })
                         put("include_photo", JSONObject().apply {
                             put("type", "BOOLEAN")
-                            put("description", "Attach a photo from Luna's camera (uses live camera frame if open, or snaps a fresh photo on demand). Set true whenever the user points the camera or says 'look at this / take a photo / what is this'.")
+                            put("description", "Default FALSE. Set true ONLY when the user explicitly mentions seeing, looking, a photo, picture, or camera (e.g. 'look at this', 'what am I seeing?', 'take a photo').")
                         })
                         put("include_video", JSONObject().apply {
                             put("type", "BOOLEAN")
-                            put("description", "Attach short video context (uses rolling camera frames if camera is open, or records a short MP4 video clip with audio on demand). Set true whenever motion, a scene, or a short clip helps Antigravity.")
+                            put("description", "Default FALSE. Set true ONLY when the user explicitly mentions video, a clip, filming, or motion/movement.")
                         })
                         put("video_seconds", JSONObject().apply {
                             put("type", "INTEGER")
-                            put("description", "Duration in seconds (2-10, default 5) if recording an on-demand short video clip.")
+                            put("description", "Duration in seconds (2-10, default 5) if include_video=true.")
                         })
                     })
                     put("required", JSONArray(listOf("goal")))
@@ -1100,7 +1100,7 @@ class CharmToolExecutor(
             "delegate_to_antigravity" -> {
                 val goal = args.optString("goal").trim()
                 val selfMod = args.optBoolean("self_modify", false)
-                val includeAudio = args.optBoolean("include_audio", true)
+                val includeAudio = args.optBoolean("include_audio", false)
                 val ambientAudioSec = args.optInt("ambient_audio_seconds", 0).coerceIn(0, 12)
                 val includePhoto = args.optBoolean("include_photo", false)
                 val includeVideo = args.optBoolean("include_video", false)
