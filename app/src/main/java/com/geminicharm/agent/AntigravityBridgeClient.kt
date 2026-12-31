@@ -47,6 +47,13 @@ data class DelegatedMediaBundle(
     }
 }
 
+data class HostMemoryBootstrap(
+    val coreFacts: List<Pair<String, String>>,
+    val recentEpisodes: List<String>,
+    val activeMemoryCount: Int,
+    val episodeCount: Int
+)
+
 data class BridgeHealth(
     val ok: Boolean,
     val antigravityConnected: Boolean,
@@ -462,6 +469,182 @@ class AntigravityBridgeClient(private val context: Context) {
             if (!currentCoroutineContext().isActive) break
             delay(backoffMs)
             backoffMs = (backoffMs * 2L).coerceAtMost(30_000L)
+        }
+    }
+
+    suspend fun fetchMemoryBootstrap(
+        baseUrl: String,
+        token: String
+    ): Result<HostMemoryBootstrap> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(token.isNotBlank()) { "Bridge token required." }
+            var lastErr: Throwable? = null
+            for (base in candidateBaseUrls(baseUrl)) {
+                val attempt = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/memory/bootstrap")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .get()
+                        .build()
+                    healthHttp.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) error("Bridge HTTP ${resp.code}")
+                        val json = JSONObject(raw)
+                        markWorkingBaseUrl(base)
+                        val stats = json.optJSONObject("stats")
+                        val coreArr = json.optJSONArray("coreMemories") ?: JSONArray()
+                        val facts = buildList {
+                            for (i in 0 until coreArr.length()) {
+                                val obj = coreArr.optJSONObject(i) ?: continue
+                                val content = obj.optString("content").trim()
+                                if (content.isBlank()) continue
+                                val cat = obj.optString("category", "fact")
+                                val key = obj.optString("key").ifBlank { "${cat}_${obj.optInt("id", i)}" }
+                                add(key to content)
+                            }
+                        }
+                        val epArr = json.optJSONArray("recentEpisodes") ?: JSONArray()
+                        val episodes = buildList {
+                            for (i in 0 until epArr.length()) {
+                                val obj = epArr.optJSONObject(i) ?: continue
+                                val date = obj.optString("date")
+                                val u = obj.optString("user").take(140)
+                                val a = obj.optString("assistant").take(140)
+                                if (u.isNotBlank()) {
+                                    add(if (a.isNotBlank()) "[$date] User: $u -> $a" else "[$date] User: $u")
+                                }
+                            }
+                        }
+                        HostMemoryBootstrap(
+                            coreFacts = facts,
+                            recentEpisodes = episodes,
+                            activeMemoryCount = stats?.optInt("activeMemories", facts.size) ?: facts.size,
+                            episodeCount = stats?.optInt("episodes", episodes.size) ?: episodes.size
+                        )
+                    }
+                }
+                if (attempt.isSuccess) return@runCatching attempt.getOrThrow()
+                lastErr = attempt.exceptionOrNull()
+            }
+            throw (lastErr ?: IllegalStateException("Could not load long-term memory"))
+        }
+    }
+
+    suspend fun recallLongTermMemory(
+        baseUrl: String,
+        token: String,
+        query: String,
+        limit: Int = 8
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(token.isNotBlank()) { "Bridge token required." }
+            val body = JSONObject().put("query", query).put("limit", limit)
+            var lastErr: Throwable? = null
+            for (base in candidateBaseUrls(baseUrl)) {
+                val attempt = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/memory/recall")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) error("Bridge HTTP ${resp.code}")
+                        markWorkingBaseUrl(base)
+                        JSONObject(raw)
+                    }
+                }
+                if (attempt.isSuccess) return@runCatching attempt.getOrThrow()
+                lastErr = attempt.exceptionOrNull()
+            }
+            throw (lastErr ?: IllegalStateException("Memory recall failed"))
+        }
+    }
+
+    suspend fun saveLongTermMemory(
+        baseUrl: String,
+        token: String,
+        key: String,
+        content: String,
+        category: String = "fact",
+        importance: Int = 4,
+        source: String = "luna"
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isBlank() || content.isBlank()) return@runCatching
+            val body = JSONObject()
+                .put("key", key)
+                .put("content", content)
+                .put("category", category)
+                .put("importance", importance)
+                .put("source", source)
+            for (base in candidateBaseUrls(baseUrl)) {
+                val ok = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/memory/remember")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (ok) {
+                    markWorkingBaseUrl(base)
+                    return@runCatching
+                }
+            }
+        }
+    }
+
+    suspend fun ingestConversationTurn(
+        baseUrl: String,
+        token: String,
+        userText: String,
+        assistantText: String,
+        source: String = "luna_live"
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isBlank() || userText.isBlank()) return@runCatching
+            val body = JSONObject()
+                .put("userText", userText)
+                .put("assistantText", assistantText)
+                .put("source", source)
+            for (base in candidateBaseUrls(baseUrl)) {
+                val ok = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/memory/ingest")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (ok) {
+                    markWorkingBaseUrl(base)
+                    return@runCatching
+                }
+            }
+        }
+    }
+
+    suspend fun forgetLongTermMemory(
+        baseUrl: String,
+        token: String,
+        key: String,
+        query: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isBlank()) return@runCatching
+            val body = JSONObject().put("key", key).put("query", query)
+            for (base in candidateBaseUrls(baseUrl)) {
+                val ok = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/memory/forget")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (ok) return@runCatching
+            }
         }
     }
 

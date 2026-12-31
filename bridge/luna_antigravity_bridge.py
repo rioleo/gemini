@@ -35,6 +35,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from luna_memory_store import LunaMemoryStore
+
 CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -413,6 +416,7 @@ def build_prompt_for_antigravity(
     user_message: str = "",
     recent_context: str = "",
     media: dict = None,
+    memory_block: str = "",
 ) -> str:
     # Compact, high-signal prompt: never truncates user_message or goal, but eliminates redundant boilerplate.
     safety_header = (
@@ -425,6 +429,12 @@ def build_prompt_for_antigravity(
     context_block = ""
     if recent_context.strip():
         context_block = f"Recent context:\n{recent_context.strip()}\n\n"
+    ltm_block = f"{memory_block.strip()}\n\n" if memory_block.strip() else ""
+    mem_cli = REPO_ROOT / "bridge" / "luna_memory_store.py"
+    mem_hint = (
+        f"Long-term memory CLI (optional, for deeper recall or saving durable facts across months/years): "
+        f"`python3 {mem_cli} recall \"<query>\"` or `remember \"<fact>\" --category <profile|preference|person|project|fact> --key <key>`.\n"
+    )
 
     media_block = ""
     if media:
@@ -450,6 +460,7 @@ def build_prompt_for_antigravity(
             + verbatim_block
             + f"Request:\n{goal}\n\n"
             + media_block
+            + ltm_block
             + context_block
             + "Steps: 1) Edit project in repo, 2) verify `./gradlew assembleDebug` (JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home), "
             + "3) commit cleanly to git, 4) reply in 1-2 crisp spoken sentences (plain prose, no markdown)."
@@ -467,7 +478,9 @@ def build_prompt_for_antigravity(
         + verbatim_block
         + f"Request:\n{goal}\n\n"
         + media_block
+        + ltm_block
         + context_block
+        + mem_hint
         + media_hint
         + "Use your tools/MCP plugins as needed. Reply directly in 1-3 concise spoken sentences "
         + "(plain prose, no markdown or file paths unless asked)."
@@ -564,8 +577,11 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     default_model: str = "flash"
     apk_mtime_by_task: dict = {}
     created_at_by_task: dict = {}
+    task_user_text_by_task: dict = {}
+    ingested_tasks: set = set()
     _apk_hash_cache: dict = {}
     apk_broadcaster = None
+    memory_store = None
 
     @classmethod
     def _get_apk_metadata(cls) -> tuple:
@@ -645,6 +661,13 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             self._handle_sse_events()
             return
 
+        if self.path == "/memory/bootstrap" or self.path.startswith("/memory/bootstrap?"):
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            self._send_json(200, self.memory_store.bootstrap_bundle())
+            return
+
         if self.path == "/apk/latest":
             if not APK_PATH.exists():
                 self._send_json(404, {"error": "No built debug APK found yet"})
@@ -705,6 +728,20 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                             and cur_apk_mtime > 0.0
                         )
                         _, apk_updated_ms, _, apk_sha256 = self._get_apk_metadata()
+                        final_reply = reply or (summary if is_done else "")
+                        if is_done and final_reply and self.memory_store is not None and conv_id not in self.ingested_tasks:
+                            self.ingested_tasks.add(conv_id)
+                            orig_user = self.task_user_text_by_task.get(conv_id, "")
+                            if orig_user:
+                                try:
+                                    self.memory_store.ingest_turn(
+                                        user_text=orig_user,
+                                        assistant_text=final_reply,
+                                        source="antigravity",
+                                        thread_id=conv_id,
+                                    )
+                                except Exception:
+                                    pass
                         self._send_json(
                             200,
                             {
@@ -712,7 +749,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                                 "runState": run_state,
                                 "done": is_done,
                                 "summary": summary,
-                                "reply": reply or (summary if is_done else ""),
+                                "reply": final_reply,
                                 "stepCount": step_count,
                                 "progress": progress_hint,
                                 "apkUpdated": apk_updated,
@@ -775,80 +812,105 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             if broadcaster is not None and sub_q is not None:
                 broadcaster.unsubscribe(sub_q)
 
-    def do_POST(self):
-        if not self._check_auth():
-            return
-
-        if self.path != "/delegate":
-            self._send_json(404, {"error": "Unknown route"})
-
-    def _write_sse_frame(self, event_name: str, payload: dict):
-        data = json.dumps(payload, separators=(",", ":"))
-        frame = f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
-        self.wfile.write(frame)
-        self.wfile.flush()
-
-    def _handle_sse_events(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-store")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.close_connection = True
-
-        broadcaster = self.apk_broadcaster
-        sub_q = broadcaster.subscribe() if broadcaster is not None else None
-        try:
-            apk_avail, apk_updated_ms, apk_size, apk_sha256 = self._get_apk_metadata()
-            self._write_sse_frame(
-                "hello",
-                {
-                    "apk_available": apk_avail,
-                    "apk_updated_ms": apk_updated_ms,
-                    "apk_size": apk_size,
-                    "apk_sha256": apk_sha256,
-                },
-            )
-            while True:
-                if sub_q is None:
-                    time.sleep(25.0)
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    continue
-                try:
-                    event_name, payload = sub_q.get(timeout=25.0)
-                    self._write_sse_frame(event_name, payload)
-                except queue.Empty:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
-        finally:
-            if broadcaster is not None and sub_q is not None:
-                broadcaster.unsubscribe(sub_q)
-            return
-
+    def _read_json_body(self, max_bytes: int = MAX_BODY_BYTES):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self._send_json(400, {"error": "Invalid Content-Length"})
-            return
-        if length <= 0 or length > MAX_BODY_BYTES:
-            self._send_json(400, {"error": f"Invalid body size (max {MAX_BODY_BYTES // (1024 * 1024)} MB)"})
-            return
-
+            return None
+        if length <= 0 or length > max_bytes:
+            self._send_json(400, {"error": f"Invalid body size (max {max_bytes // (1024 * 1024)} MB)"})
+            return None
         try:
             raw_body = self.rfile.read(length)
             if self.headers.get("Content-Encoding", "").lower().strip() == "gzip":
                 raw_body = gzip.decompress(raw_body)
-                if len(raw_body) > MAX_BODY_BYTES:
+                if len(raw_body) > max_bytes:
                     self._send_json(400, {"error": "Decompressed body exceeds limit"})
-                    return
-            body = json.loads(raw_body.decode("utf-8"))
+                    return None
+            return json.loads(raw_body.decode("utf-8"))
         except Exception:
             self._send_json(400, {"error": "Malformed JSON"})
+            return None
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+
+        if self.path == "/memory/recall":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=262_144)
+            if body is None:
+                return
+            query = str(body.get("query", "")).strip()
+            try:
+                limit = max(1, min(20, int(body.get("limit", 8))))
+            except (TypeError, ValueError):
+                limit = 8
+            self._send_json(200, self.memory_store.recall(query, limit=limit))
+            return
+
+        if self.path == "/memory/remember":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=262_144)
+            if body is None:
+                return
+            content = str(body.get("content") or body.get("value") or "").strip()
+            if not content:
+                self._send_json(400, {"error": "Missing content"})
+                return
+            res = self.memory_store.remember(
+                content=content,
+                category=str(body.get("category", "fact")),
+                key=str(body.get("key", "")),
+                importance=int(body.get("importance", 3) or 3),
+                tags=str(body.get("tags", "")),
+                source=str(body.get("source", "luna")),
+            )
+            self._send_json(200, res)
+            return
+
+        if self.path == "/memory/ingest":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=524_288)
+            if body is None:
+                return
+            res = self.memory_store.ingest_turn(
+                user_text=str(body.get("userText", "")),
+                assistant_text=str(body.get("assistantText", "")),
+                source=str(body.get("source", "luna_live")),
+                thread_id=str(body.get("threadId", "")),
+            )
+            self._send_json(200, res)
+            return
+
+        if self.path == "/memory/forget":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=65_536)
+            if body is None:
+                return
+            changed = self.memory_store.forget(
+                memory_id=body.get("id"),
+                key=str(body.get("key", "")),
+                query=str(body.get("query", "")),
+            )
+            self._send_json(200, {"deleted": changed})
+            return
+
+        if self.path != "/delegate":
+            self._send_json(404, {"error": "Unknown route"})
+            return
+
+        body = self._read_json_body(max_bytes=MAX_BODY_BYTES)
+        if body is None:
             return
 
         goal = str(body.get("goal", "")).strip()
@@ -871,12 +933,19 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             default_model=self.default_model,
             requested_model=requested_model,
         )
+        memory_block = ""
+        if self.memory_store is not None:
+            try:
+                memory_block = self.memory_store.build_prompt_memory_block(f"{user_message} {goal}")
+            except Exception:
+                memory_block = ""
         prompt_text = build_prompt_for_antigravity(
             goal=goal,
             self_modify=self_modify,
             user_message=user_message,
             recent_context=recent_context,
             media=media_info,
+            memory_block=memory_block,
         )
 
         clean_title_source = " ".join((user_message or goal).split())
@@ -898,6 +967,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                 raise RuntimeError("Antigravity returned no conversation ID")
             self.apk_mtime_by_task[conv_id] = APK_PATH.stat().st_mtime if APK_PATH.exists() else 0.0
             self.created_at_by_task[conv_id] = time.time()
+            self.task_user_text_by_task[conv_id] = user_message or goal
             self._send_json(
                 200,
                 {
@@ -931,6 +1001,8 @@ def main():
     broadcaster = ApkUpdateBroadcaster(LunaBridgeHandler._get_apk_metadata)
     broadcaster.start()
     LunaBridgeHandler.apk_broadcaster = broadcaster
+    mem_store = LunaMemoryStore()
+    LunaBridgeHandler.memory_store = mem_store
 
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True

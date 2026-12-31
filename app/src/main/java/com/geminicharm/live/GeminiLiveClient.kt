@@ -69,7 +69,8 @@ class GeminiLiveClient(
         tasks: List<CharmTask>,
         selfRules: List<LunaSelfRule>,
         safetyLevel: SafetyLevel,
-        deviceContextSnapshot: String
+        deviceContextSnapshot: String,
+        recentEpisodes: List<String> = emptyList()
     ) {
         disconnect()
         if (apiKey.isBlank()) {
@@ -93,7 +94,7 @@ class GeminiLiveClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.d(TAG, "WebSocket opened, sending setup for $modelName")
                 val setupPayload = buildSetupJson(
-                    modelName, persona, memories, tasks, selfRules, safetyLevel, deviceContextSnapshot
+                    modelName, persona, memories, tasks, selfRules, safetyLevel, deviceContextSnapshot, recentEpisodes
                 )
                 webSocket.send(setupPayload.toString())
             }
@@ -302,14 +303,21 @@ class GeminiLiveClient(
         tasks: List<CharmTask>,
         selfRules: List<LunaSelfRule>,
         safetyLevel: SafetyLevel,
-        deviceContextSnapshot: String
+        deviceContextSnapshot: String,
+        recentEpisodes: List<String> = emptyList()
     ): JSONObject {
         val cleanModel = if (modelName.startsWith("models/")) modelName else "models/$modelName"
 
         val memoryBlock = if (memories.isEmpty()) {
             "No saved memories yet."
         } else {
-            memories.joinToString("\n") { "- ${it.key}: ${it.value}" }
+            memories.take(24).joinToString("\n") { "- ${it.key}: ${it.value}" }
+        }
+
+        val episodesBlock = if (recentEpisodes.isEmpty()) {
+            "No recent cross-session episodes yet."
+        } else {
+            recentEpisodes.take(5).joinToString("\n") { "- $it" }
         }
 
         val taskBlock = tasks.filter { !it.completed }.let { active ->
@@ -338,6 +346,7 @@ class GeminiLiveClient(
               3. When reporting results, be transparent about which sources you checked.
             - NEVER refuse a safe user command by claiming "I can't" or "I don't have access to that." Always figure out how to accomplish the task using your general-purpose primitives!
             - REMOTE ANTIGRAVITY SUPERPOWER: For heavy coding, browser automation, deep Workspace/MCP research, identifying songs/sounds/visual scenes, OR whenever the user asks you to fix/redesign/upgrade yourself, call `delegate_to_antigravity(goal, self_modify, include_audio, ambient_audio_seconds, include_photo, include_video, video_seconds)` and `install_luna_self_update`. MULTIMODAL TOKEN EFFICIENCY: Leave `include_audio`, `include_photo`, and `include_video` all `false` by default for normal text/calendar/email/coding tasks so you never waste tokens. ONLY set `include_audio=true` (and `ambient_audio_seconds=6` when live music/sound is playing) if the user explicitly mentions hearing, audio, a song, music, tune, or sound; ONLY set `include_photo=true` if they explicitly mention seeing, looking, a photo, picture, or camera; ONLY set `include_video=true` (and optional `video_seconds`, 2-10s) if they explicitly mention video, a clip, or motion. Luna also receives instant push notifications over Server-Sent Events (`/events`) from the Antigravity Bridge whenever a newer APK is built, downloads it automatically, and opens Android's PackageInstaller confirmation prompt (requiring only a single tap from the user, per Android OS security). CRITICAL: NEVER shorten, paraphrase, or truncate the user's message when delegating—pass their complete verbatim request. When you later receive a `[REMOTE ANTIGRAVITY RESULT]` message, relay Antigravity's findings directly to the user right away.
+            - LONG-TERM MEMORY (MONTHS & YEARS): Whenever the user mentions something from past conversations, earlier weeks/months/years, people, projects, or asks "do you remember...", call `recall_long_term_memory(query)` first to search your persistent SQLite memory vault. Whenever the user shares a durable preference, personal fact, family detail, or ongoing project worth remembering long-term, proactively call `remember_fact(key, value)`.
             - Speak concisely (1-3 crisp sentences unless detail is requested). Never read out markdown symbols.
 
             Your self-authored operating rules:
@@ -346,8 +355,11 @@ class GeminiLiveClient(
             Live owner & device context:
             ${deviceContextSnapshot.ifBlank { "Personal device context disabled by user." }}
 
-            Known facts about your owner:
+            Known long-term facts about your owner:
             $memoryBlock
+
+            Recent cross-session conversation episodes:
+            $episodesBlock
 
             Current active errands:
             $taskBlock

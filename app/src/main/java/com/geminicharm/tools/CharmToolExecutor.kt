@@ -33,6 +33,9 @@ class CharmToolExecutor(
     private val onAddTask: (CharmTask) -> Unit,
     private val onCompleteTask: (String) -> Boolean,
     private val onRememberFact: (MemoryFact) -> Unit,
+    private val onRecallLongTermMemory: (query: String) -> JSONObject = { q ->
+        JSONObject().put("status", "ok").put("query", q).put("memories", JSONArray()).put("episodes", JSONArray())
+    },
     private val onSetMood: (AvatarMood) -> Unit,
     private val onToggleCamera: (Boolean) -> Unit,
     private val onCreateMiniApp: (String) -> Unit,
@@ -141,20 +144,37 @@ class CharmToolExecutor(
         declarations.put(
             JSONObject().apply {
                 put("name", "remember_fact")
-                put("description", "Store a durable personal fact or preference about the user in Charm's long-term memory.")
+                put("description", "Store a durable personal fact, preference, person, project, or commitment in Luna's multi-year cross-thread long-term memory (persists across months, years, and Antigravity sessions).")
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
                     put("properties", JSONObject().apply {
                         put("key", JSONObject().apply {
                             put("type", "STRING")
-                            put("description", "Short topic key, e.g. 'favorite_coffee' or 'home_city'.")
+                            put("description", "Short canonical topic key, e.g. 'favorite_coffee', 'home_city', 'kids_names'.")
                         })
                         put("value", JSONObject().apply {
                             put("type", "STRING")
-                            put("description", "The fact to remember.")
+                            put("description", "The durable fact or preference to remember.")
                         })
                     })
                     put("required", JSONArray(listOf("key", "value")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "recall_long_term_memory")
+                put("description", "Search Luna's multi-year cross-thread long-term memory vault (durable facts, preferences, people, projects, and dated past conversations across months and years). Call this whenever the user references something from a previous conversation, past week/month/year, or asks 'do you remember...'.")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("query", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Natural language query, topic, person, or date hint (e.g. 'Japan trip October 2025' or 'favorite ramen').")
+                        })
+                    })
+                    put("required", JSONArray(listOf("query")))
                 })
             }
         )
@@ -888,6 +908,19 @@ class CharmToolExecutor(
                     )
                 } else {
                     ToolExecutionResult(JSONObject().put("status", "error"))
+                }
+            }
+
+            "recall_long_term_memory" -> {
+                val query = args.optString("query").trim()
+                if (query.isBlank()) {
+                    ToolExecutionResult(JSONObject().put("status", "error").put("message", "Empty query"))
+                } else {
+                    val res = onRecallLongTermMemory(query)
+                    ToolExecutionResult(
+                        res,
+                        badgeSummary = "Recalled memory: ${query.take(36)}"
+                    )
                 }
             }
 

@@ -154,6 +154,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var lastVerbatimUserMessage: String = ""
     @Volatile
+    private var recentMemoryEpisodes: List<String> = emptyList()
+    @Volatile
     private var pendingRelayAnnouncement: String? = null
     @Volatile
     private var lastAudioOutputTimestampMs: Long = 0L
@@ -228,8 +230,21 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     .filterNot { it.key.equals(fact.key, ignoreCase = true) } + fact
                 storage.saveMemories(updated)
                 _uiState.update { it.copy(memories = updated) }
+                val cfg = _uiState.value.config
+                if (cfg.antigravityBridgeToken.isNotBlank()) {
+                    antigravityBridge.saveLongTermMemory(
+                        baseUrl = cfg.antigravityBridgeUrl,
+                        token = cfg.antigravityBridgeToken,
+                        key = fact.key,
+                        content = fact.value,
+                        category = "fact",
+                        importance = 4,
+                        source = "luna_tool"
+                    )
+                }
             }
         },
+        onRecallLongTermMemory = { query -> recallLongTermMemorySync(query) },
         onSetMood = { mood -> setTemporaryMood(mood, 6000L) },
         onToggleCamera = { enabled ->
             _uiState.update { it.copy(cameraVisionEnabled = enabled) }
@@ -445,6 +460,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         restoreOrCleanCachedLocalApk()
+        syncLongTermMemoryFromHost()
         startApkUpdatePushStream()
     }
 
@@ -585,7 +601,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             tasks = state.tasks,
             selfRules = state.selfRules,
             safetyLevel = state.config.safetyLevel,
-            deviceContextSnapshot = contextSnapshot
+            deviceContextSnapshot = contextSnapshot,
+            recentEpisodes = recentMemoryEpisodes
         )
     }
 
@@ -701,6 +718,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isSendingText = false) }
             result.onSuccess { reply ->
                 appendMessage(ChatMessage(isUser = false, text = reply))
+                persistTurnToLongTermMemory(clean, reply, source = "luna_text")
                 setTemporaryMood(AvatarMood.HAPPY, 3500L)
             }.onFailure { err ->
                 appendMessage(
@@ -905,6 +923,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         if (prev.antigravityBridgeUrl != next.antigravityBridgeUrl ||
             prev.antigravityBridgeToken != next.antigravityBridgeToken
         ) {
+            syncLongTermMemoryFromHost()
             startApkUpdatePushStream()
         }
     }
@@ -962,6 +981,91 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _uiState.value.memories.filterNot { it.key == key }
         storage.saveMemories(updated)
         _uiState.update { it.copy(memories = updated) }
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isNotBlank()) {
+            viewModelScope.launch {
+                antigravityBridge.forgetLongTermMemory(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    key = key
+                )
+            }
+        }
+    }
+
+    private fun syncLongTermMemoryFromHost() {
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isBlank() || _uiState.value.isLockedByBiometric) return
+        viewModelScope.launch {
+            antigravityBridge.fetchMemoryBootstrap(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+                .onSuccess { boot ->
+                    recentMemoryEpisodes = boot.recentEpisodes
+                    if (boot.coreFacts.isNotEmpty()) {
+                        val existingByKey = _uiState.value.memories.associateBy { it.key.lowercase() }.toMutableMap()
+                        boot.coreFacts.forEach { (k, v) ->
+                            existingByKey[k.lowercase()] = MemoryFact(key = k, value = v)
+                        }
+                        val merged = existingByKey.values.toList()
+                        storage.saveMemories(merged)
+                        _uiState.update { it.copy(memories = merged) }
+                    }
+                }
+        }
+    }
+
+    private fun persistTurnToLongTermMemory(userText: String, assistantText: String, source: String) {
+        val u = userText.trim()
+        val a = assistantText.trim()
+        if (u.isBlank()) return
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isBlank()) return
+        viewModelScope.launch {
+            antigravityBridge.ingestConversationTurn(
+                baseUrl = cfg.antigravityBridgeUrl,
+                token = cfg.antigravityBridgeToken,
+                userText = u,
+                assistantText = a,
+                source = source
+            )
+        }
+    }
+
+    private fun recallLongTermMemorySync(query: String): org.json.JSONObject {
+        val cfg = _uiState.value.config
+        if (cfg.antigravityBridgeToken.isNotBlank()) {
+            val remote = runBlocking {
+                antigravityBridge.recallLongTermMemory(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    query = query,
+                    limit = 8
+                )
+            }
+            if (remote.isSuccess) {
+                return remote.getOrThrow().put("status", "ok").put("source", "host_long_term_vault")
+            }
+        }
+        // Offline fallback: search local on-device memories + recent messages
+        val terms = query.lowercase().split(Regex("\\s+")).filter { it.length >= 2 }
+        val memArr = org.json.JSONArray()
+        _uiState.value.memories.forEach { m ->
+            val hay = "${m.key} ${m.value}".lowercase()
+            if (terms.isEmpty() || terms.any { hay.contains(it) }) {
+                memArr.put(org.json.JSONObject().put("key", m.key).put("content", m.value))
+            }
+        }
+        val epArr = org.json.JSONArray()
+        _uiState.value.messages.takeLast(40).forEach { msg ->
+            if (terms.any { msg.text.lowercase().contains(it) }) {
+                epArr.put(org.json.JSONObject().put("who", if (msg.isUser) "user" else "luna").put("text", msg.text.take(220)))
+            }
+        }
+        return org.json.JSONObject()
+            .put("status", "ok")
+            .put("source", "offline_local_cache")
+            .put("query", query)
+            .put("memories", memArr)
+            .put("episodes", epArr)
     }
 
     fun clearHistory() {
@@ -2119,6 +2223,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (text.isNotBlank()) {
             appendMessage(ChatMessage(isUser = false, text = text))
+            val lastUser = lastVerbatimUserMessage.trim()
+            if (lastUser.isNotBlank()) {
+                persistTurnToLongTermMemory(lastUser, text, source = "luna_live")
+            }
         }
     }
 
