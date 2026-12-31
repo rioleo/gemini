@@ -443,6 +443,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 launchPendingApkInstaller(file, pending.updatedMs, pending.sha256, manualTrigger = true)
             }
         }
+        restoreOrCleanCachedLocalApk()
         startApkUpdatePushStream()
     }
 
@@ -1057,18 +1058,38 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun installPendingOrLatestUpdate() {
-        val pending = _uiState.value.pendingApkUpdate
-        val cachedFile = pending?.downloadedFilePath?.let(::File)
-        if (pending != null && cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L) {
-            launchPendingApkInstaller(
-                apkFile = cachedFile,
-                updatedMs = pending.updatedMs,
-                sha256 = pending.sha256,
-                manualTrigger = true
-            )
-            return
+    private fun restoreOrCleanCachedLocalApk() {
+        viewModelScope.launch {
+            val cached = antigravityBridge.getCachedUninstalledApk()
+            if (cached == null) {
+                val curPath = _uiState.value.pendingApkUpdate?.downloadedFilePath
+                if (curPath != null && !File(curPath).exists()) {
+                    _uiState.update { it.copy(pendingApkUpdate = null) }
+                }
+                return@launch
+            }
+            _uiState.update { cur ->
+                val existing = cur.pendingApkUpdate
+                if (existing != null && existing.sha256.equals(cached.sha256, ignoreCase = true) &&
+                    existing.downloadedFilePath == cached.file.absolutePath
+                ) {
+                    cur
+                } else {
+                    cur.copy(
+                        pendingApkUpdate = PendingApkUpdate(
+                            updatedMs = cached.file.lastModified(),
+                            sha256 = cached.sha256,
+                            downloadedFilePath = cached.file.absolutePath,
+                            needsInstallPermission = !antigravityBridge.canRequestPackageInstalls(),
+                            awaitIdleToPrompt = false
+                        )
+                    )
+                }
+            }
         }
+    }
+
+    fun installPendingOrLatestUpdate() {
         installLatestSelfUpdate()
     }
 
@@ -1077,8 +1098,38 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!isUpdateCheckRunning.compareAndSet(false, true)) return@launch
             try {
+                // 1. Check if a valid, un-installed APK is already downloaded locally on disk
+                val cachedLocal = antigravityBridge.getCachedUninstalledApk()
+                val health = if (cfg.antigravityBridgeToken.isNotBlank()) {
+                    antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+                } else null
+
+                val serverHasEvenNewer = health != null &&
+                    health.ok &&
+                    health.apkAvailable &&
+                    health.apkSha256.isNotBlank() &&
+                    (cachedLocal == null || !cachedLocal.sha256.equals(health.apkSha256, ignoreCase = true))
+
+                // Reuse the local cached APK directly whenever it exists and isn't superseded by a newer build
+                // (including when offline or when you missed/dismissed the earlier system install prompt!).
+                if (cachedLocal != null && !serverHasEvenNewer) {
+                    _uiState.update {
+                        it.copy(
+                            isBridgeBusy = false,
+                            bridgeStatus = "Installing cached local APK (${cachedLocal.sizeBytes / 1024L} KB)..."
+                        )
+                    }
+                    launchPendingApkInstaller(
+                        apkFile = cachedLocal.file,
+                        updatedMs = health?.apkUpdatedMs?.takeIf { it > 0L } ?: cachedLocal.file.lastModified(),
+                        sha256 = cachedLocal.sha256,
+                        manualTrigger = true
+                    )
+                    return@launch
+                }
+
+                // 2. Otherwise download the newer APK from the bridge (falling back to cachedLocal if download fails)
                 _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Downloading Luna update APK...") }
-                val health = antigravityBridge.checkHealth(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
                 val res = antigravityBridge.downloadLatestApk(
                     cfg.antigravityBridgeUrl,
                     cfg.antigravityBridgeToken
@@ -1087,14 +1138,29 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(isBridgeBusy = false) }
                     launchPendingApkInstaller(
                         apkFile = downloaded.file,
-                        updatedMs = health.apkUpdatedMs,
+                        updatedMs = health?.apkUpdatedMs ?: System.currentTimeMillis(),
                         sha256 = downloaded.sha256,
                         manualTrigger = true
                     )
                 }.onFailure { err ->
-                    val msg = err.message ?: "Update failed"
-                    _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
-                    showBanner(msg.take(65))
+                    if (cachedLocal != null) {
+                        _uiState.update {
+                            it.copy(
+                                isBridgeBusy = false,
+                                bridgeStatus = "Using locally downloaded APK..."
+                            )
+                        }
+                        launchPendingApkInstaller(
+                            apkFile = cachedLocal.file,
+                            updatedMs = cachedLocal.file.lastModified(),
+                            sha256 = cachedLocal.sha256,
+                            manualTrigger = true
+                        )
+                    } else {
+                        val msg = err.message ?: "Update failed"
+                        _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                        showBanner(msg.take(65))
+                    }
                 }
             } finally {
                 isUpdateCheckRunning.set(false)
@@ -1216,15 +1282,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
 
-            _uiState.update {
-                it.copy(
-                    isBridgeBusy = if (manualTest) true else it.isBridgeBusy,
-                    bridgeStatus = "New Luna APK detected — downloading..."
-                )
-            }
-            if (!manualTest) showBanner("New Luna update detected — downloading...")
-
-            val downloaded = if (cachedMatches && manualTest) {
+            val downloaded = if (cachedMatches) {
                 val sha = withContext(Dispatchers.IO) { antigravityBridge.computeFileSha256(existingFile) }
                 Result.success(
                     com.geminicharm.agent.DownloadedApk(
@@ -1234,6 +1292,13 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             } else {
+                _uiState.update {
+                    it.copy(
+                        isBridgeBusy = if (manualTest) true else it.isBridgeBusy,
+                        bridgeStatus = "New Luna APK detected — downloading..."
+                    )
+                }
+                if (!manualTest) showBanner("New Luna update detected — downloading...")
                 antigravityBridge.downloadLatestApk(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
             }
 

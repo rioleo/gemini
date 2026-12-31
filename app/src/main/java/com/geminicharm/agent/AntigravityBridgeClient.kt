@@ -513,6 +513,46 @@ class AntigravityBridgeClient(private val context: Context) {
         true
     }.getOrDefault(false)
 
+    fun getCachedUpdateApkFile(): File {
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        return File(updatesDir, "gemini-luna-update.apk")
+    }
+
+    fun isValidApkFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 64_000L) return false
+        return runCatching {
+            file.inputStream().use { input ->
+                val b0 = input.read()
+                val b1 = input.read()
+                b0 == 0x50 && b1 == 0x4B
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Inspects any locally cached update APK on disk:
+     * - If it matches the currently installed APK's SHA-256, deletes the stale cache file to free space.
+     * - If it is a valid APK newer/different from the installed APK, returns it so Luna can launch
+     *   Android's installer directly without forcing a re-download.
+     */
+    suspend fun getCachedUninstalledApk(): DownloadedApk? = withContext(Dispatchers.IO) {
+        val file = getCachedUpdateApkFile()
+        if (!file.exists()) return@withContext null
+        if (!isValidApkFile(file)) {
+            runCatching { file.delete() }
+            return@withContext null
+        }
+        val cachedSha = computeFileSha256(file)
+        if (cachedSha.isBlank()) return@withContext null
+        val installedSha = getInstalledApkSha256()
+        if (installedSha.isNotBlank() && cachedSha.equals(installedSha, ignoreCase = true)) {
+            // Already installed — reclaim disk space
+            runCatching { file.delete() }
+            return@withContext null
+        }
+        DownloadedApk(file = file, sizeBytes = file.length(), sha256 = cachedSha)
+    }
+
     /**
      * Downloads the latest APK from the authenticated Antigravity Host Bridge
      * atomically and verifies ZIP/APK magic bytes + SHA-256.
