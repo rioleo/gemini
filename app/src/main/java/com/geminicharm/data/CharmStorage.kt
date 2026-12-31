@@ -301,6 +301,30 @@ class CharmStorage(context: Context) {
         return prefs.getString("miniapp_${appId}_$key", "") ?: ""
     }
 
+    fun loadAllMiniAppScopedData(appId: String): Map<String, String> {
+        val prefix = "miniapp_${appId}_"
+        val out = LinkedHashMap<String, String>()
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith(prefix) && v is String) {
+                out[k.removePrefix(prefix)] = v
+            }
+        }
+        return out
+    }
+
+    fun deleteMiniAppScopedData(appId: String) {
+        val prefix = "miniapp_${appId}_"
+        val editor = prefs.edit()
+        var removed = false
+        prefs.all.keys.forEach { k ->
+            if (k.startsWith(prefix)) {
+                editor.remove(k)
+                removed = true
+            }
+        }
+        if (removed) editor.apply()
+    }
+
     fun loadSelfRules(): List<LunaSelfRule> {
         val raw = prefs.getString(KEY_SELF_RULES, null) ?: return emptyList()
         return runCatching {

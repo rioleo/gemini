@@ -41,6 +41,21 @@ class CharmToolExecutor(
     private val onToggleCamera: (Boolean) -> Unit,
     private val onCreateMiniApp: (String) -> Unit,
     private val onUpgradeMiniApp: (String, String) -> Boolean,
+    private val onListMiniApps: () -> JSONObject = {
+        JSONObject().put("status", "ok").put("count", 0).put("mini_apps", JSONArray())
+    },
+    private val onInspectMiniApp: (String) -> JSONObject = { q ->
+        JSONObject().put("status", "not_found").put("query", q)
+    },
+    private val onOpenMiniApp: (String) -> JSONObject = { q ->
+        JSONObject().put("status", "not_found").put("query", q)
+    },
+    private val onCloseMiniApp: () -> JSONObject = {
+        JSONObject().put("status", "closed")
+    },
+    private val onDeleteMiniApp: (String) -> JSONObject = { q ->
+        JSONObject().put("status", "not_found").put("query", q)
+    },
     private val onDelegateGoal: (String) -> String,
     private val onDelegateToAntigravity: (
         goal: String,
@@ -386,8 +401,81 @@ class CharmToolExecutor(
 
         declarations.put(
             JSONObject().apply {
+                put("name", "list_mini_apps")
+                put("description", "List all Luna Mini-Apps installed on this phone (both custom mini-apps Luna created and built-in samples), including their titles, summaries, capabilities, saved data keys, and whether one is currently open.")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject())
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "inspect_mini_app")
+                put("description", "Inspect a specific Luna Mini-App in detail: its summary, capabilities, UI buttons/controls, currently saved per-app data, health check status, and any runtime JS errors.")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("app_title", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Title, partial title, keyword, or ID of the Mini-App to inspect.")
+                        })
+                    })
+                    put("required", JSONArray(listOf("app_title")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "open_mini_app")
+                put("description", "Open and launch an existing Luna Mini-App on screen by title, keyword, or ID.")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("app_title", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Title, partial title, keyword, or ID of the Mini-App to launch.")
+                        })
+                    })
+                    put("required", JSONArray(listOf("app_title")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "close_mini_app")
+                put("description", "Close the currently open Luna Mini-App and return to Luna's main screen.")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject())
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "delete_mini_app")
+                put("description", "Delete a custom Luna Mini-App that Luna previously created (built-in sample apps are protected).")
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("app_title", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Title, partial title, or ID of the custom Mini-App to delete.")
+                        })
+                    })
+                    put("required", JSONArray(listOf("app_title")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
                 put("name", "create_mini_app")
-                put("description", "Generate and immediately deploy a custom interactive hyper-personal Mini-App on the user's Gemini Luna device (for example, a kids Karuta card song camera, feeding timer, or custom flashcard game).")
+                put("description", "Generate, validate, and immediately deploy a complete, fully functional custom interactive Mini-App on the user's Gemini Luna device (for example, a kids Karuta card song camera, feeding timer, or custom flashcard game). Check installed mini-apps first to avoid accidental duplicates.")
                 put("parameters", JSONObject().apply {
                     put("type", "OBJECT")
                     put("properties", JSONObject().apply {
@@ -930,7 +1018,7 @@ class CharmToolExecutor(
     }
 
     fun execute(name: String, args: JSONObject): ToolExecutionResult {
-        if (name != "set_avatar_mood" && name != "get_device_status" && name != "list_tasks") {
+        if (name !in setOf("set_avatar_mood", "get_device_status", "list_tasks", "list_mini_apps", "inspect_mini_app", "inspect_self_state")) {
             if (!LunaSafetyGuard.allowToolExecution()) {
                 return ToolExecutionResult(
                     JSONObject().put("status", "rate_limited").put("message", "Too many actions per minute; paused by AI Safety Shield.")
@@ -1193,6 +1281,53 @@ class CharmToolExecutor(
                 }
             }
 
+            "list_mini_apps" -> ToolExecutionResult(onListMiniApps())
+
+            "inspect_mini_app" -> {
+                val title = args.optString("app_title").trim()
+                if (title.isBlank()) {
+                    ToolExecutionResult(JSONObject().put("status", "error").put("message", "Missing app_title"))
+                } else {
+                    ToolExecutionResult(onInspectMiniApp(title))
+                }
+            }
+
+            "open_mini_app" -> {
+                val title = args.optString("app_title").trim()
+                if (title.isBlank()) {
+                    ToolExecutionResult(JSONObject().put("status", "error").put("message", "Missing app_title"))
+                } else {
+                    val res = onOpenMiniApp(title)
+                    val openedTitle = res.optString("title", title)
+                    ToolExecutionResult(
+                        res,
+                        badgeSummary = if (res.optString("status") == "opened") "Opened Mini-App: $openedTitle" else null
+                    )
+                }
+            }
+
+            "close_mini_app" -> {
+                val res = onCloseMiniApp()
+                ToolExecutionResult(
+                    res,
+                    badgeSummary = if (res.optString("status") == "closed") "Closed Mini-App" else null
+                )
+            }
+
+            "delete_mini_app" -> {
+                val title = args.optString("app_title").trim()
+                if (title.isBlank()) {
+                    ToolExecutionResult(JSONObject().put("status", "error").put("message", "Missing app_title"))
+                } else {
+                    val res = onDeleteMiniApp(title)
+                    val deletedTitle = res.optString("title", title)
+                    ToolExecutionResult(
+                        res,
+                        badgeSummary = if (res.optString("status") == "deleted") "Deleted Mini-App: $deletedTitle" else null
+                    )
+                }
+            }
+
             "create_mini_app" -> {
                 val prompt = args.optString("prompt").trim()
                 val check = LunaSafetyGuard.checkPromptSafety(prompt)
@@ -1204,7 +1339,10 @@ class CharmToolExecutor(
                     onCreateMiniApp(prompt)
                     onSetMood(AvatarMood.THINKING)
                     ToolExecutionResult(
-                        JSONObject().put("status", "building").put("prompt", prompt),
+                        JSONObject()
+                            .put("status", "building")
+                            .put("prompt", prompt)
+                            .put("message", "Building and validating the Mini-App now; it will open automatically once verified."),
                         badgeSummary = "Building Mini-App..."
                     )
                 }
@@ -1218,8 +1356,14 @@ class CharmToolExecutor(
                     ToolExecutionResult(JSONObject().put("status", "blocked"))
                 } else {
                     val found = onUpgradeMiniApp(title, imp)
+                    val resp = JSONObject()
+                        .put("status", if (found) "upgrading" else "not_found")
+                        .put("app_title", title)
+                    if (!found) {
+                        resp.put("available_mini_apps", onListMiniApps().optJSONArray("mini_apps") ?: JSONArray())
+                    }
                     ToolExecutionResult(
-                        JSONObject().put("status", if (found) "upgrading" else "not_found").put("app_title", title),
+                        resp,
                         badgeSummary = if (found) "Upgrading Mini-App: $title" else null
                     )
                 }

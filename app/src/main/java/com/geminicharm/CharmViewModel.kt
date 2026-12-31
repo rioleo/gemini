@@ -31,6 +31,7 @@ import kotlinx.coroutines.runBlocking
 import com.geminicharm.data.CharmStorage
 import com.geminicharm.live.GeminiLiveCallbacks
 import com.geminicharm.live.GeminiLiveClient
+import com.geminicharm.miniapps.MiniAppQualityEngine
 import com.geminicharm.model.AgentRun
 import com.geminicharm.model.AgentRunStatus
 import com.geminicharm.model.AvatarAccessory
@@ -70,6 +71,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class AudioLevelState(
@@ -153,6 +155,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private val transcriptLock = Any()
     private val inputTranscriptBuf = StringBuilder()
     private val outputTranscriptBuf = StringBuilder()
+    private val miniAppRuntimeErrors = ConcurrentHashMap<String, MutableList<String>>()
     private val cameraFrameLock = Any()
     private val recentCameraFrames = ArrayDeque<Pair<Long, ByteArray>>()
     private var lifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
@@ -259,6 +262,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         },
         onCreateMiniApp = { prompt -> generateAndLaunchMiniApp(prompt) },
         onUpgradeMiniApp = { title, improvement -> upgradeMiniAppByTitle(title, improvement) },
+        onListMiniApps = { listMiniAppsJson() },
+        onInspectMiniApp = { query -> inspectMiniAppJson(query) },
+        onOpenMiniApp = { query -> openMiniAppByQueryJson(query) },
+        onCloseMiniApp = { closeMiniAppJson() },
+        onDeleteMiniApp = { query -> deleteMiniAppByQueryJson(query) },
         onDelegateGoal = { goal -> delegateAutonomousGoal(goal) },
         onDelegateToAntigravity = { goal, selfMod, includeAudio, ambientAudioSec, includePhoto, includeVideo, videoSeconds ->
             startAntigravityDelegation(
@@ -641,7 +649,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             safetyLevel = state.config.safetyLevel,
             deviceContextSnapshot = contextSnapshot,
             recentEpisodes = recentMemoryEpisodes,
-            capabilityGaps = state.capabilityGaps
+            capabilityGaps = state.capabilityGaps,
+            miniApps = state.miniApps,
+            activeMiniAppId = state.activeMiniApp?.id
         )
     }
 
@@ -756,7 +766,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 prompt = clean,
                 persona = state.persona,
                 memories = state.memories,
-                safetyLevel = state.config.safetyLevel
+                safetyLevel = state.config.safetyLevel,
+                miniApps = state.miniApps,
+                activeMiniAppId = state.activeMiniApp?.id
             )
             _uiState.update { it.copy(isSendingText = false) }
             result.onSuccess { reply ->
@@ -1269,15 +1281,23 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { app ->
                 val updated = _uiState.value.miniApps + app
                 storage.saveUserMiniApps(updated)
+                miniAppRuntimeErrors.remove(app.id)
                 _uiState.update {
                     it.copy(
                         isGeneratingMiniApp = false,
                         miniApps = updated,
-                        activeMiniApp = app
+                        activeMiniApp = app,
+                        cameraVisionEnabled = false
                     )
                 }
+                syncFaceTrackingState()
                 hapticTick(strong = true)
                 showBanner("Created Mini-App: ${app.title}")
+                notifyMiniAppLifecycle(
+                    eventTag = "MINI-APP CREATED",
+                    app = app,
+                    detail = "Built, validated, and opened '${app.title}' (${app.summary}, camera=${app.usesCamera})."
+                )
             }.onFailure { err ->
                 val msg = err.message ?: "Could not generate Mini-App"
                 _uiState.update {
@@ -1287,6 +1307,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 showBanner(msg.take(65))
+                notifyMiniAppLifecycle(
+                    eventTag = "MINI-APP BUILD FAILED",
+                    app = null,
+                    detail = "Could not build Mini-App for '${prompt.take(90)}': $msg"
+                )
             }
         }
     }
@@ -1304,12 +1329,138 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteMiniApp(id: String) {
+        val target = _uiState.value.miniApps.firstOrNull { it.id == id }
+        if (target == null || target.isBuiltInSample) return
         val updated = _uiState.value.miniApps.filterNot { it.id == id && !it.isBuiltInSample }
         storage.saveUserMiniApps(updated)
+        storage.deleteMiniAppScopedData(id)
+        miniAppRuntimeErrors.remove(id)
         _uiState.update {
             it.copy(
                 miniApps = updated,
                 activeMiniApp = if (it.activeMiniApp?.id == id) null else it.activeMiniApp
+            )
+        }
+    }
+
+    fun reportMiniAppRuntimeError(appId: String, error: String) {
+        val clean = error.trim().take(220)
+        if (clean.isBlank()) return
+        val bucket = miniAppRuntimeErrors.computeIfAbsent(appId) { mutableListOf() }
+        synchronized(bucket) {
+            if (bucket.lastOrNull() != clean) {
+                bucket.add(clean)
+                if (bucket.size > 10) bucket.removeAt(0)
+            }
+        }
+    }
+
+    fun getMiniAppRuntimeErrors(appId: String): List<String> {
+        val bucket = miniAppRuntimeErrors[appId] ?: return emptyList()
+        return synchronized(bucket) { bucket.toList() }
+    }
+
+    fun autoFixMiniAppRuntimeError(app: LunaMiniApp, errorMsg: String) {
+        upgradeMiniAppByTitle(
+            titleQuery = app.id,
+            improvement = "Fix this runtime JavaScript error so every interaction works cleanly: $errorMsg"
+        )
+    }
+
+    fun listMiniAppsJson(): org.json.JSONObject {
+        val state = _uiState.value
+        return MiniAppQualityEngine.buildListJson(
+            apps = state.miniApps,
+            activeMiniAppId = state.activeMiniApp?.id,
+            loadSavedKeys = { appId -> storage.loadAllMiniAppScopedData(appId).keys },
+            getRuntimeErrors = { appId -> getMiniAppRuntimeErrors(appId) }
+        )
+    }
+
+    fun inspectMiniAppJson(query: String): org.json.JSONObject {
+        val state = _uiState.value
+        val target = MiniAppQualityEngine.findMiniAppByQuery(state.miniApps, query)
+            ?: return org.json.JSONObject()
+                .put("status", "not_found")
+                .put("query", query)
+                .put("available_mini_apps", listMiniAppsJson().optJSONArray("mini_apps") ?: org.json.JSONArray())
+
+        return MiniAppQualityEngine.buildInspectJson(
+            app = target,
+            isCurrentlyOpen = state.activeMiniApp?.id == target.id,
+            savedData = storage.loadAllMiniAppScopedData(target.id),
+            runtimeErrors = getMiniAppRuntimeErrors(target.id)
+        )
+    }
+
+    fun openMiniAppByQueryJson(query: String): org.json.JSONObject {
+        val state = _uiState.value
+        val target = MiniAppQualityEngine.findMiniAppByQuery(state.miniApps, query)
+            ?: return org.json.JSONObject()
+                .put("status", "not_found")
+                .put("query", query)
+                .put("available_mini_apps", listMiniAppsJson().optJSONArray("mini_apps") ?: org.json.JSONArray())
+
+        launchMiniApp(target)
+        showBanner("Opened Mini-App: ${target.title}")
+        return org.json.JSONObject()
+            .put("status", "opened")
+            .put("id", target.id)
+            .put("title", target.title)
+            .put("summary", target.summary)
+            .put("usesCamera", target.usesCamera)
+    }
+
+    fun closeMiniAppJson(): org.json.JSONObject {
+        val cur = _uiState.value.activeMiniApp
+            ?: return org.json.JSONObject().put("status", "none_open")
+        closeActiveMiniApp()
+        return org.json.JSONObject()
+            .put("status", "closed")
+            .put("title", cur.title)
+    }
+
+    fun deleteMiniAppByQueryJson(query: String): org.json.JSONObject {
+        val state = _uiState.value
+        val target = MiniAppQualityEngine.findMiniAppByQuery(state.miniApps, query)
+            ?: return org.json.JSONObject()
+                .put("status", "not_found")
+                .put("query", query)
+                .put("available_mini_apps", listMiniAppsJson().optJSONArray("mini_apps") ?: org.json.JSONArray())
+        if (target.isBuiltInSample) {
+            return org.json.JSONObject()
+                .put("status", "protected")
+                .put("title", target.title)
+                .put("message", "Built-in sample mini-apps cannot be deleted.")
+        }
+        deleteMiniApp(target.id)
+        showBanner("Deleted Mini-App: ${target.title}")
+        return org.json.JSONObject()
+            .put("status", "deleted")
+            .put("id", target.id)
+            .put("title", target.title)
+    }
+
+    private fun notifyMiniAppLifecycle(eventTag: String, app: LunaMiniApp?, detail: String) {
+        if (app != null) {
+            val cfg = _uiState.value.config
+            if (cfg.antigravityBridgeToken.isNotBlank()) {
+                viewModelScope.launch {
+                    antigravityBridge.saveLongTermMemory(
+                        baseUrl = cfg.antigravityBridgeUrl,
+                        token = cfg.antigravityBridgeToken,
+                        key = "mini_app_${MiniAppQualityEngine.safeOriginSlug(app.id)}",
+                        content = "Luna Mini-App '${app.title}' (${app.iconEmoji}): ${app.summary} (camera=${app.usesCamera})",
+                        category = "project",
+                        importance = 3,
+                        source = "luna_miniapp"
+                    )
+                }
+            }
+        }
+        if (_uiState.value.liveState == LiveConnectionState.CONNECTED) {
+            liveClient.sendTextTurn(
+                "[$eventTag] $detail Give the user a brief 1-sentence confirmation."
             )
         }
     }
@@ -2112,12 +2263,14 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun delegateAutonomousGoal(goal: String): String {
         val state = _uiState.value
-        val ownerCtx = if (state.config.personalContextEnabled) {
+        val deviceCtx = if (state.config.personalContextEnabled) {
             deviceContextProvider.buildCompactLiveContextSnapshot(
                 batteryPercent = state.batteryPercent,
                 isCharging = state.isCharging
             )
         } else "Personal context disabled."
+        val miniAppsCtx = MiniAppQualityEngine.buildPromptSummaryBlock(state.miniApps, state.activeMiniApp?.id)
+        val ownerCtx = "$deviceCtx\n\nInstalled Luna Mini-Apps:\n$miniAppsCtx"
 
         val run = orchestrator.launchAutonomousGoal(
             goal = goal,
@@ -2185,6 +2338,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             }
             put("open_capability_gaps_count", openGaps.size)
             put("open_capability_gaps", gapsArr)
+            put("mini_apps_count", state.miniApps.size)
+            put("active_mini_app", state.activeMiniApp?.title ?: "")
+            put("mini_apps", listMiniAppsJson().optJSONArray("mini_apps") ?: org.json.JSONArray())
         }
     }
 
@@ -2386,10 +2542,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun upgradeMiniAppByTitle(titleQuery: String, improvement: String): Boolean {
-        val target = _uiState.value.miniApps.firstOrNull {
-            it.title.contains(titleQuery, ignoreCase = true)
-        } ?: return false
+        val target = MiniAppQualityEngine.findMiniAppByQuery(_uiState.value.miniApps, titleQuery)
+            ?: return false
         val state = _uiState.value
+        val observedErrors = getMiniAppRuntimeErrors(target.id)
         viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingMiniApp = true, mood = AvatarMood.THINKING) }
             showBanner("Upgrading ${target.title}...")
@@ -2398,23 +2554,39 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 modelName = state.config.textModel,
                 existing = target,
                 improvementRequest = improvement,
-                safetyLevel = state.config.safetyLevel
+                safetyLevel = state.config.safetyLevel,
+                runtimeErrors = observedErrors
             )
             res.onSuccess { upgraded ->
                 val updated = _uiState.value.miniApps.filterNot { it.id == upgraded.id } + upgraded
                 storage.saveUserMiniApps(updated)
+                miniAppRuntimeErrors.remove(target.id)
+                miniAppRuntimeErrors.remove(upgraded.id)
                 _uiState.update {
                     it.copy(
                         isGeneratingMiniApp = false,
                         miniApps = updated,
-                        activeMiniApp = upgraded
+                        activeMiniApp = upgraded,
+                        cameraVisionEnabled = false
                     )
                 }
+                syncFaceTrackingState()
                 hapticTick(strong = true)
                 showBanner("Upgraded: ${upgraded.title}")
+                notifyMiniAppLifecycle(
+                    eventTag = "MINI-APP UPGRADED",
+                    app = upgraded,
+                    detail = "Upgraded and verified '${upgraded.title}' (${upgraded.summary})."
+                )
             }.onFailure { err ->
-                _uiState.update { it.copy(isGeneratingMiniApp = false, miniAppError = err.message) }
-                showBanner("Upgrade failed: ${err.message?.take(55)}")
+                val msg = err.message ?: "Upgrade failed"
+                _uiState.update { it.copy(isGeneratingMiniApp = false, miniAppError = msg) }
+                showBanner("Upgrade failed: ${msg.take(55)}")
+                notifyMiniAppLifecycle(
+                    eventTag = "MINI-APP UPGRADE FAILED",
+                    app = null,
+                    detail = "Could not upgrade '${target.title}': $msg"
+                )
             }
         }
         return true

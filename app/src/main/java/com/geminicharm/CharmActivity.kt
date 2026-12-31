@@ -412,6 +412,11 @@ class CharmActivity : AppCompatActivity() {
 
                         // Active Sandboxed Luna Mini-App Runner (e.g. Karuta Song Camera)
                         val runningApp = state.activeMiniApp
+                        LaunchedEffect(runningApp?.id, runningApp?.usesCamera) {
+                            if (runningApp?.usesCamera == true) {
+                                ensureCameraPermissionThen { }
+                            }
+                        }
                         if (runningApp != null) {
                             LunaMiniAppRunner(
                                 app = runningApp,
@@ -426,6 +431,12 @@ class CharmActivity : AppCompatActivity() {
                                     viewModel.saveMiniAppScopedData(appId, key, value)
                                 },
                                 onVibrate = { ms -> viewModel.hapticDuration(ms) },
+                                onRuntimeError = { appId, err ->
+                                    viewModel.reportMiniAppRuntimeError(appId, err)
+                                },
+                                onRequestAutoFix = { app, err ->
+                                    viewModel.autoFixMiniAppRuntimeError(app, err)
+                                },
                                 onBack = { viewModel.closeActiveMiniApp() }
                             )
                         }

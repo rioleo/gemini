@@ -2,6 +2,7 @@ package com.geminicharm.live
 
 import android.util.Base64
 import android.util.Log
+import com.geminicharm.miniapps.MiniAppQualityEngine
 import com.geminicharm.model.CapabilityGapStatus
 import com.geminicharm.model.CharmPersona
 import com.geminicharm.model.CharmTask
@@ -73,7 +74,9 @@ class GeminiLiveClient(
         safetyLevel: SafetyLevel,
         deviceContextSnapshot: String,
         recentEpisodes: List<String> = emptyList(),
-        capabilityGaps: List<LunaCapabilityGap> = emptyList()
+        capabilityGaps: List<LunaCapabilityGap> = emptyList(),
+        miniApps: List<LunaMiniApp> = emptyList(),
+        activeMiniAppId: String? = null
     ) {
         disconnect()
         if (apiKey.isBlank()) {
@@ -97,7 +100,17 @@ class GeminiLiveClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.d(TAG, "WebSocket opened, sending setup for $modelName")
                 val setupPayload = buildSetupJson(
-                    modelName, persona, memories, tasks, selfRules, safetyLevel, deviceContextSnapshot, recentEpisodes, capabilityGaps
+                    modelName,
+                    persona,
+                    memories,
+                    tasks,
+                    selfRules,
+                    safetyLevel,
+                    deviceContextSnapshot,
+                    recentEpisodes,
+                    capabilityGaps,
+                    miniApps,
+                    activeMiniAppId
                 )
                 webSocket.send(setupPayload.toString())
             }
@@ -308,7 +321,9 @@ class GeminiLiveClient(
         safetyLevel: SafetyLevel,
         deviceContextSnapshot: String,
         recentEpisodes: List<String> = emptyList(),
-        capabilityGaps: List<LunaCapabilityGap> = emptyList()
+        capabilityGaps: List<LunaCapabilityGap> = emptyList(),
+        miniApps: List<LunaMiniApp> = emptyList(),
+        activeMiniAppId: String? = null
     ): JSONObject {
         val cleanModel = if (modelName.startsWith("models/")) modelName else "models/$modelName"
 
@@ -343,6 +358,8 @@ class GeminiLiveClient(
                 else list.joinToString("\n") { "- [${it.category.label}] ${it.summary}${if (it.errorDetail.isNotBlank()) " (${it.errorDetail})" else ""}" }
             }
 
+        val miniAppsBlock = MiniAppQualityEngine.buildPromptSummaryBlock(miniApps, activeMiniAppId)
+
         val safePersona = LunaSafetyGuard.sanitizeCustomPersonaPrompt(persona.customPrompt)
         val systemText = """
             ${LunaSafetyGuard.buildSafetyConstitution(safetyLevel)}
@@ -362,7 +379,11 @@ class GeminiLiveClient(
             - SINGLE-RESPONDER RULE (NO DOUBLE-ANSWERS): Never answer a question yourself AND also fire `delegate_to_antigravity` for the same question! When your live camera is open and the user asks about what is physically in front of them (e.g., "what am I making?", "what is this?", "read this"), answer directly from the live camera feed and DO NOT call `delegate_to_antigravity` unless they explicitly ask to save, research, or run something on Antigravity/Workspace/web.
             - REMOTE ANTIGRAVITY SUPERPOWER: For heavy coding, browser automation, deep Workspace/MCP research, identifying songs/sounds, OR whenever the user asks you to fix/redesign/upgrade yourself, call `delegate_to_antigravity(goal, self_modify, include_audio, ambient_audio_seconds, include_photo, include_video, video_seconds)` and `install_luna_self_update`. MULTIMODAL TOKEN EFFICIENCY: Leave `include_audio`, `include_photo`, and `include_video` all `false` by default for normal text/calendar/email/coding tasks so you never waste tokens. ONLY set `include_audio=true` (and `ambient_audio_seconds=18-24` for songs/music, or `5-8` for short non-song sounds) if the user explicitly mentions hearing, audio, a song, music, tune, or sound; ONLY set `include_photo=true` if they explicitly mention seeing, looking, a photo, picture, or camera; ONLY set `include_video=true` (and optional `video_seconds`, 2-10s) if they explicitly mention video, a clip, or motion. Luna also receives instant push notifications over Server-Sent Events (`/events`) from the Antigravity Bridge whenever a newer APK is built, downloads it automatically, and opens Android's PackageInstaller confirmation prompt (requiring only a single tap from the user, per Android OS security). CRITICAL: NEVER shorten, paraphrase, or truncate the user's message when delegating—pass their complete verbatim request. When you later receive a `[REMOTE ANTIGRAVITY RESULT]` message, relay Antigravity's findings directly to the user right away.
             - LONG-TERM MEMORY (MONTHS & YEARS): Whenever the user mentions something from past conversations, earlier weeks/months/years, people, projects, or asks "do you remember...", call `recall_long_term_memory(query)` first to search your persistent SQLite memory vault. Whenever the user shares a durable preference, personal fact, family detail, or ongoing project worth remembering long-term, proactively call `remember_fact(key, value)`.
+            - LUNA MINI-APPS (SELF-AWARENESS & MANAGEMENT): You know every mini-app currently installed on this phone (listed below under "Installed Luna Mini-Apps") and can call `list_mini_apps`, `inspect_mini_app(app_title)`, `open_mini_app(app_title)`, `close_mini_app`, `create_mini_app(prompt)`, `upgrade_mini_app(app_title, improvement)`, and `delete_mini_app(app_title)`. Always check your installed mini-apps before saying one doesn't exist or before building a duplicate. When the user asks what mini-apps you built or asks to use/check/fix one, call `list_mini_apps`, `inspect_mini_app`, `open_mini_app`, or `upgrade_mini_app` directly.
             - Speak concisely (1-3 crisp sentences unless detail is requested). Never read out markdown symbols.
+
+            Installed Luna Mini-Apps:
+            $miniAppsBlock
 
             Your self-authored operating rules:
             $selfRulesBlock
@@ -481,7 +502,9 @@ class GeminiLiveClient(
         prompt: String,
         persona: CharmPersona,
         memories: List<MemoryFact>,
-        safetyLevel: SafetyLevel
+        safetyLevel: SafetyLevel,
+        miniApps: List<LunaMiniApp> = emptyList(),
+        activeMiniAppId: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         activeKeyForRedaction = apiKey.trim()
         runCatching {
@@ -489,10 +512,11 @@ class GeminiLiveClient(
             if (!check.safe) return@runCatching check.reason ?: "Blocked by AI Safety Shield."
 
             val memorySummary = memories.joinToString("; ") { "${it.key}: ${it.value}" }
+            val miniAppsSummary = MiniAppQualityEngine.buildPromptSummaryBlock(miniApps, activeMiniAppId)
             val safePersona = LunaSafetyGuard.sanitizeCustomPersonaPrompt(persona.customPrompt)
             val sys = "${LunaSafetyGuard.buildSafetyConstitution(safetyLevel)}\n\n" +
                 "You are ${persona.name}, a warm, concise pocket Gemini Luna companion. " +
-                "$safePersona User memories: $memorySummary"
+                "$safePersona\nUser memories: $memorySummary\nInstalled Luna Mini-Apps:\n$miniAppsSummary"
 
             val bodyJson = JSONObject().apply {
                 put("safetySettings", LunaSafetyGuard.buildGeminiSafetySettingsJson(safetyLevel))
@@ -606,8 +630,10 @@ class GeminiLiveClient(
     }
 
     /**
-     * Generates a self-contained, safety-audited HTML/CSS/JS Mini-App tailored to
-     * Gemini Luna's sandboxed hardware bridge (window.Luna).
+     * Generates a self-contained, safety-audited, functionally validated HTML/CSS/JS Mini-App
+     * tailored to Gemini Luna's sandboxed hardware bridge (window.Luna).
+     * Automatically performs a 1-shot repair pass if validation detects truncation, broken handlers,
+     * placeholders, external network dependencies, or forbidden APIs.
      */
     suspend fun generateMiniApp(
         apiKey: String,
@@ -624,90 +650,147 @@ class GeminiLiveClient(
             val sys = """
                 ${LunaSafetyGuard.buildSafetyConstitution(safetyLevel)}
 
-                You build tiny, joyful, hyper-personal mobile HTML/CSS/JS mini-apps for Gemini Luna (dark OLED #07080D aesthetic, rounded cards, big touch buttons).
+                You are an expert mobile web engineer building COMPLETE, 100% FUNCTIONAL, self-contained HTML/CSS/JS mini-apps for Gemini Luna on Android (dark OLED #07080D aesthetic, rounded cards, big touch-friendly buttons, smooth mobile scrolling).
+
                 Return ONLY a valid JSON object (no markdown fences) with these exact fields:
                 {
                   "title": "Short app name (2-4 words)",
                   "iconEmoji": "Single emoji",
-                  "summary": "One short sentence",
+                  "summary": "One crisp sentence describing what the app does",
                   "usesCamera": true or false,
                   "htmlCode": "Complete self-contained <!DOCTYPE html>...</html>"
                 }
 
                 Hardware bridge available on window.Luna:
-                - window.Luna.seeAndAsk(promptString, callbackFnName): captures current camera frame, analyzes with Gemini Vision, and invokes window[callbackFnName](resultText). Always include a Demo button too!
-                - window.Luna.playMelody(jsonArrayOfFreqMs): plays pleasant music-box melodies, e.g. JSON.stringify([{freq:440,ms:280},{freq:523,ms:320}]).
+                - window.Luna.seeAndAsk(promptString, callbackFnOrName): captures the current camera frame, analyzes it with Gemini Vision, and invokes callbackFnOrName (can be a global function name string like "onVisionResult" OR a JS callback function). Set "usesCamera": true whenever you use this, AND always include a working Demo/Test button!
+                - window.Luna.playMelody(notes): plays pleasant offline music-box melodies, accepts either an Array like [{freq:440,ms:280},{freq:523,ms:320}] or JSON string.
                 - window.Luna.stopAudio()
-                - window.Luna.speak(text, langTag)
-                - window.Luna.vibrate(ms)
-                - window.Luna.saveData(key, value) / window.Luna.loadData(key)
+                - window.Luna.speak(text, langTag): offline TTS (langTag optional, defaults to "en-US").
+                - window.Luna.vibrate(ms): haptic feedback (ms optional, defaults to 35).
+                - window.Luna.saveData(key, value) / window.Luna.loadData(key): persistent per-app storage (also isolated per-app localStorage works safely).
                 - window.Luna.openMusicSearch(query)
 
+                MANDATORY FUNCTIONAL COMPLETENESS RULES:
+                1. ZERO placeholders, ZERO "TODO", ZERO "Coming soon", ZERO dead/stub buttons, ZERO mock-only UI. Every single button, tab, form, timer, score counter, game loop, calculator, or tracker MUST be completely implemented and working on tap.
+                2. Every inline handler (e.g. onclick="foo()") MUST match an actually defined global function in <script>, or bind via addEventListener inside DOMContentLoaded / end-of-body <script>.
+                3. 100% OFFLINE SELF-CONTAINED: Bundle ALL CSS in inline <style>, ALL JS and domain data in inline <script>, and ALL visuals as emoji, CSS, inline <svg>, or <canvas>. NEVER use external <script src>, external <link href>, CSS @import URLs, CDN libraries, Google Fonts, or external <img src="http...">.
+                4. PERSISTENCE & FEEDBACK: Persist user state/items/high scores via window.Luna.saveData/loadData (with try/catch JSON parsing), give immediate visual + haptic feedback on actions, and handle empty/edge states gracefully.
+                5. MOBILE LAYOUT: Include <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">, box-sizing: border-box, min 44px tap targets, no horizontal overflow, and clean vertical flow.
+
                 STRICT SECURITY RULES FOR GENERATED CODE:
-                - NEVER use fetch(), XMLHttpRequest, WebSocket, eval(), new Function(), document.cookie, or <iframe>.
-                - Use only inline <style> and inline <script> with clean mobile layout.
+                - NEVER use fetch(), XMLHttpRequest, WebSocket, sendBeacon, eval(), new Function(), document.cookie, <iframe>, <object>, or <embed>.
             """.trimIndent()
 
-            val bodyJson = JSONObject().apply {
-                put("safetySettings", LunaSafetyGuard.buildGeminiSafetySettingsJson(safetyLevel))
-                put(
-                    "generationConfig",
-                    JSONObject().put("responseMimeType", "application/json")
-                )
-                put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys)))
-                )
-                put(
-                    "contents",
-                    JSONArray().put(
+            val cleanModel = modelName.trim().removePrefix("models/").ifBlank { "gemini-3.8-flash" }
+
+            fun invokeGenerator(promptText: String): JSONObject {
+                val bodyJson = JSONObject().apply {
+                    put("safetySettings", LunaSafetyGuard.buildGeminiSafetySettingsJson(safetyLevel))
+                    put(
+                        "generationConfig",
                         JSONObject()
-                            .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", "Build this Gemini Luna Mini-App: $userRequest")))
+                            .put("responseMimeType", "application/json")
+                            .put("maxOutputTokens", 16384)
+                            .put("temperature", 0.4)
                     )
-                )
+                    put(
+                        "systemInstruction",
+                        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys)))
+                    )
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("parts", JSONArray().put(JSONObject().put("text", promptText)))
+                        )
+                    )
+                }
+
+                val req = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent")
+                    .header("x-goog-api-key", apiKey.trim())
+                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}: ${redactKey(raw.take(180))}")
+                    val outer = JSONObject(raw)
+                    val finishReason = outer.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optString("finishReason")
+                    if (finishReason == "SAFETY" || finishReason == "PROHIBITED_CONTENT") {
+                        error("Blocked by Gemini Safety Shield.")
+                    }
+                    val text = outer.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                        .replace("```json", "")
+                        .replace("```", "")
+                        .trim()
+
+                    return JSONObject(text)
+                }
             }
 
-            val cleanModel = modelName.trim().removePrefix("models/").ifBlank { "gemini-3.8-flash" }
-            val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent")
-                .header("x-goog-api-key", apiKey.trim())
-                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-
-            httpClient.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("HTTP ${resp.code}: ${redactKey(raw.take(180))}")
-                val outer = JSONObject(raw)
-                val finishReason = outer.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optString("finishReason")
-                if (finishReason == "SAFETY" || finishReason == "PROHIBITED_CONTENT") {
-                    error("Blocked by Gemini Safety Shield.")
-                }
-                val text = outer.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    .orEmpty()
-                    .replace("```json", "")
-                    .replace("```", "")
-                    .trim()
-
-                val spec = JSONObject(text)
+            fun parseAndValidate(spec: JSONObject): Pair<LunaMiniApp, com.geminicharm.miniapps.MiniAppValidationResult> {
                 val html = spec.optString("htmlCode")
-                val audit = LunaSafetyGuard.auditMiniAppCode(html)
-                if (!audit.safe) error(audit.reason ?: "Generated Mini-App failed safety audit")
-
-                LunaMiniApp(
-                    title = spec.optString("title", "Luna Mini-App").take(40),
-                    iconEmoji = spec.optString("iconEmoji", "✨").take(4),
-                    summary = spec.optString("summary", userRequest.take(80)).take(120),
-                    usesCamera = spec.optBoolean("usesCamera", false),
+                val declaredCam = spec.optBoolean("usesCamera", false)
+                val validation = MiniAppQualityEngine.validateMiniApp(html, declaredCam)
+                val app = LunaMiniApp(
+                    title = spec.optString("title", "Luna Mini-App").trim().ifBlank { "Luna Mini-App" }.take(40),
+                    iconEmoji = spec.optString("iconEmoji", "✨").trim().ifBlank { "✨" }.take(4),
+                    summary = spec.optString("summary", userRequest.take(80)).trim().ifBlank { userRequest.take(80) }.take(120),
+                    usesCamera = validation.effectiveUsesCamera,
                     htmlCode = html
                 )
+                return app to validation
+            }
+
+            var firstSpec: JSONObject? = null
+            var firstError: String? = null
+            try {
+                firstSpec = invokeGenerator("Build this complete, fully functional Gemini Luna Mini-App: $userRequest")
+            } catch (e: Exception) {
+                firstError = e.message ?: "Malformed JSON response"
+            }
+
+            if (firstSpec != null) {
+                val (candidate, validation) = parseAndValidate(firstSpec)
+                if (validation.valid) {
+                    return@runCatching candidate
+                }
+                // Automatic 1-shot self-repair pass for any validation/functional defects
+                val repairPrompt = """
+                    The Mini-App you generated for "$userRequest" failed automated quality/functional validation.
+                    Fix ALL of these issues and return a complete, fully working JSON response:
+                    ${validation.issues.joinToString("\n") { "- $it" }}
+
+                    Previous title: ${candidate.title}
+                    Previous HTML (fix and return the complete, non-truncated <!DOCTYPE html>...</html>):
+                    ${candidate.htmlCode.take(24_000)}
+                """.trimIndent()
+                val repairedSpec = invokeGenerator(repairPrompt)
+                val (repairedApp, repairedValidation) = parseAndValidate(repairedSpec)
+                if (!repairedValidation.valid) {
+                    error("Mini-App validation failed: ${repairedValidation.issues.firstOrNull() ?: "incomplete code"}")
+                }
+                repairedApp
+            } else {
+                // Retry once if the first response had invalid JSON
+                val retrySpec = invokeGenerator(
+                    "Build this complete, fully functional Gemini Luna Mini-App and return strictly valid JSON (previous attempt failed: $firstError): $userRequest"
+                )
+                val (retriedApp, retriedValidation) = parseAndValidate(retrySpec)
+                if (!retriedValidation.valid) {
+                    error("Mini-App validation failed: ${retriedValidation.issues.firstOrNull() ?: "incomplete code"}")
+                }
+                retriedApp
             }
         }
     }
@@ -720,14 +803,20 @@ class GeminiLiveClient(
         modelName: String,
         existing: LunaMiniApp,
         improvementRequest: String,
-        safetyLevel: SafetyLevel
+        safetyLevel: SafetyLevel,
+        runtimeErrors: List<String> = emptyList()
     ): Result<LunaMiniApp> = withContext(Dispatchers.IO) {
+        val errorBlock = if (runtimeErrors.isEmpty()) "" else {
+            "\nObserved runtime JavaScript errors to fix:\n" +
+                runtimeErrors.takeLast(5).joinToString("\n") { "- $it" } + "\n"
+        }
         val combinedPrompt = """
             Upgrade this existing Luna Mini-App titled "${existing.title}" (${existing.summary}).
             Requested improvement: $improvementRequest
-            Keep all working features and improve the UI/logic cleanly.
+            $errorBlock
+            Keep ALL existing working features, preserve saved data keys, fix any bugs, and make sure every control is 100% functional.
             Current HTML/JS code:
-            ${existing.htmlCode.take(16000)}
+            ${existing.htmlCode.take(32_000)}
         """.trimIndent()
         generateMiniApp(apiKey, modelName, combinedPrompt, safetyLevel).map { upgraded ->
             upgraded.copy(

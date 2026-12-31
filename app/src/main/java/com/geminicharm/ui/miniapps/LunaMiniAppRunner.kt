@@ -4,13 +4,17 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,28 +45,33 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.geminicharm.miniapps.LunaMelodyPlayer
+import com.geminicharm.miniapps.MiniAppQualityEngine
 import com.geminicharm.model.AvatarPalette
 import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.ui.vision.CameraVisionOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Sandboxed runtime for hyper-personal Gemini Luna Mini-Apps.
- * Security guarantees:
- * - Strict CSP blocks arbitrary network fetches from generated JS
+ * Security & reliability guarantees:
+ * - Strict offline CSP + WebViewClient request interception block arbitrary network calls
  * - No file:// or content:// access; external navigation blocked
+ * - Each mini-app gets its own isolated origin (`https://<slug>.luna-sandbox.local/`) so
+ *   both native localStorage and window.Luna.saveData stay strictly per-app without crashing
  * - Gemini API key NEVER enters the WebView; vision calls run natively in Kotlin
  * - Vision calls rate-limited (>= 2.5s cooldown) to protect API quota
- * - Local storage strictly namespaced per mini-app ID
+ * - Runtime JS & console errors are captured and surfaced so Luna can inspect & auto-fix them
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -72,6 +82,8 @@ fun LunaMiniAppRunner(
     onLoadScopedData: (String, String) -> String,
     onSaveScopedData: (String, String, String) -> Unit,
     onVibrate: (Long) -> Unit,
+    onRuntimeError: (String, String) -> Unit = { _, _ -> },
+    onRequestAutoFix: ((LunaMiniApp, String) -> Unit)? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -81,6 +93,7 @@ fun LunaMiniAppRunner(
     val lastVisionCallMs = remember { AtomicLong(0L) }
     var useFrontCamera by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var latestRuntimeError by remember(app.id, app.htmlCode) { mutableStateOf<String?>(null) }
 
     val tts = remember {
         var engine: TextToSpeech? = null
@@ -103,7 +116,19 @@ fun LunaMiniAppRunner(
         }
     }
 
-    val bridge = remember(app.id) {
+    val recordError: (String) -> Unit = remember(app.id, app.htmlCode) {
+        { rawMsg ->
+            val clean = rawMsg.trim().take(220)
+            if (clean.isNotBlank()) {
+                scope.launch(Dispatchers.Main) {
+                    latestRuntimeError = clean
+                }
+                onRuntimeError(app.id, clean)
+            }
+        }
+    }
+
+    val bridge = remember(app.id, app.htmlCode) {
         object {
             @JavascriptInterface
             fun seeAndAsk(prompt: String, callbackName: String) {
@@ -144,6 +169,11 @@ fun LunaMiniAppRunner(
             }
 
             @JavascriptInterface
+            fun speak(text: String) {
+                speak(text, "en-US")
+            }
+
+            @JavascriptInterface
             fun speak(text: String, langTag: String) {
                 val clean = text.take(240)
                 if (clean.isBlank()) return
@@ -152,6 +182,11 @@ fun LunaMiniAppRunner(
                     tts.language = locale
                     tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "luna_miniapp_tts")
                 }
+            }
+
+            @JavascriptInterface
+            fun vibrate() {
+                onVibrate(35L)
             }
 
             @JavascriptInterface
@@ -186,6 +221,11 @@ fun LunaMiniAppRunner(
                 }
             }
 
+            @JavascriptInterface
+            fun reportRuntimeError(message: String) {
+                recordError(message)
+            }
+
             private fun deliverCallback(fnName: String, payload: String) {
                 val escaped = JSONObject.quote(payload)
                 scope.launch(Dispatchers.Main) {
@@ -199,7 +239,10 @@ fun LunaMiniAppRunner(
     }
 
     val hardenedHtml = remember(app.id, app.htmlCode) {
-        injectStrictCsp(app.htmlCode)
+        MiniAppQualityEngine.injectRuntimeHarness(app.htmlCode)
+    }
+    val appOrigin = remember(app.id) {
+        "https://${MiniAppQualityEngine.safeOriginSlug(app.id)}.luna-sandbox.local/"
     }
 
     Column(
@@ -236,6 +279,47 @@ fun LunaMiniAppRunner(
             }
         }
 
+        // Runtime error bar with optional 1-tap auto-fix via Luna
+        val errText = latestRuntimeError
+        if (errText != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF281219))
+                    .border(1.dp, Color(0xFFFF6B81).copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Runtime issue: $errText",
+                    color = Color(0xFFFFB3BE),
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onRequestAutoFix != null) {
+                    Text(
+                        text = "Auto-Fix",
+                        color = Color(0xFF07080D),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF3BF0C5))
+                            .clickable {
+                                latestRuntimeError = null
+                                onRequestAutoFix(app, errText)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
         // Embedded live CameraX viewport when the Mini-App uses camera vision
         if (app.usesCamera) {
             Box(
@@ -256,7 +340,7 @@ fun LunaMiniAppRunner(
             }
         }
 
-        // Sandboxed WebView running the Mini-App
+        // Sandboxed WebView running the Mini-App; keyed on (id, htmlCode) so upgrades reload immediately
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -265,55 +349,87 @@ fun LunaMiniAppRunner(
                 .clip(RoundedCornerShape(22.dp))
                 .border(1.dp, Color(0xFF20263B), RoundedCornerShape(22.dp))
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        setBackgroundColor(android.graphics.Color.parseColor("#07080D"))
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = false
-                            allowFileAccess = false
-                            allowContentAccess = false
-                            @Suppress("DEPRECATION")
-                            allowFileAccessFromFileURLs = false
-                            @Suppress("DEPRECATION")
-                            allowUniversalAccessFromFileURLs = false
-                            setGeolocationEnabled(false)
-                            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            builtInZoomControls = false
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                // Block all external navigations inside sandboxed mini-apps
-                                return true
+            key(app.id, app.htmlCode) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            setBackgroundColor(android.graphics.Color.parseColor("#07080D"))
+                            settings.apply {
+                                javaScriptEnabled = true
+                                // Isolated per-app origin keeps localStorage strictly scoped per mini-app
+                                domStorageEnabled = true
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                @Suppress("DEPRECATION")
+                                allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                allowUniversalAccessFromFileURLs = false
+                                setGeolocationEnabled(false)
+                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                builtInZoomControls = false
+                                mediaPlaybackRequiresUserGesture = false
                             }
-                        }
-                        addJavascriptInterface(bridge, "Luna")
-                        loadDataWithBaseURL(
-                            "https://luna-sandbox.local/",
-                            hardenedHtml,
-                            "text/html",
-                            "UTF-8",
-                            null
-                        )
-                        webViewRef = this
-                    }
-                }
-            )
-        }
-    }
-}
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                        recordError(
+                                            "${consoleMessage.message()} (line ${consoleMessage.lineNumber()})"
+                                        )
+                                    }
+                                    return super.onConsoleMessage(consoleMessage)
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    // Block all external navigations inside sandboxed mini-apps
+                                    return true
+                                }
 
-private fun injectStrictCsp(rawHtml: String): String {
-    val cspMeta =
-        """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">"""
-    return if (rawHtml.contains("<head>", ignoreCase = true)) {
-        rawHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>\n$cspMeta")
-    } else {
-        "<!DOCTYPE html><html><head>$cspMeta</head><body>$rawHtml</body></html>"
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val scheme = request?.url?.scheme?.lowercase(Locale.US).orEmpty()
+                                    val host = request?.url?.host?.lowercase(Locale.US).orEmpty()
+                                    val allowed = scheme == "data" ||
+                                        scheme == "blob" ||
+                                        host.endsWith(".luna-sandbox.local") ||
+                                        host == "luna-sandbox.local"
+                                    return if (allowed) {
+                                        null
+                                    } else {
+                                        WebResourceResponse(
+                                            "text/plain",
+                                            "UTF-8",
+                                            403,
+                                            "Blocked by Luna Sandbox",
+                                            emptyMap(),
+                                            ByteArrayInputStream(ByteArray(0))
+                                        )
+                                    }
+                                }
+                            }
+                            addJavascriptInterface(bridge, "_LunaNative")
+                            loadDataWithBaseURL(
+                                appOrigin,
+                                hardenedHtml,
+                                "text/html",
+                                "UTF-8",
+                                null
+                            )
+                            webViewRef = this
+                        }
+                    },
+                    onRelease = { view ->
+                        if (webViewRef === view) webViewRef = null
+                        runCatching { view.destroy() }
+                    }
+                )
+            }
+        }
     }
 }
