@@ -42,6 +42,7 @@ fun CharmAvatarCanvas(
     modifier: Modifier = Modifier,
     starFieldContext: StarFieldContext = StarFieldContext(),
     faceGaze: FaceGazeState = FaceGazeState(),
+    isUpdatePulseActive: Boolean = false,
     centerYFraction: Float = 0.43f
 ) {
     val sim = remember { StarFieldSimState(persona.form) }
@@ -54,6 +55,7 @@ fun CharmAvatarCanvas(
     val latestMotion by rememberUpdatedState(motion)
     val latestContext by rememberUpdatedState(starFieldContext)
     val latestFaceGaze by rememberUpdatedState(faceGaze)
+    val latestUpdatePulseActive by rememberUpdatedState(isUpdatePulseActive)
     val latestCenterYFraction by rememberUpdatedState(centerYFraction)
 
     var frameTick by remember { mutableLongStateOf(0L) }
@@ -77,6 +79,7 @@ fun CharmAvatarCanvas(
                     motion = latestMotion,
                     context = latestContext,
                     faceGaze = latestFaceGaze,
+                    isUpdatePulseActive = latestUpdatePulseActive,
                     targetCenterYFraction = latestCenterYFraction
                 )
                 frameTick++

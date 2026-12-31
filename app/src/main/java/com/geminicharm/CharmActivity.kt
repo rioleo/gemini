@@ -248,7 +248,7 @@ class CharmActivity : AppCompatActivity() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black),
+                        .background(Color(0xFF040A1C)),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -716,6 +716,7 @@ private fun LunaAvatarLayer(
         onDoubleTapVision = onDoubleTapVision,
         starFieldContext = state.starFieldContext,
         faceGaze = faceGaze,
+        isUpdatePulseActive = state.pendingApkUpdate != null || state.isApkUpdateBusy,
         centerYFraction = centerYFraction,
         modifier = Modifier.fillMaxSize()
     )
@@ -750,7 +751,7 @@ private fun CharmMainStage(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(Color(0xFF040A1C))
     ) {
         // Living OLED Presence (isolated high-frequency state)
         LunaAvatarLayer(

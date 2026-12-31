@@ -125,6 +125,8 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
     var faceOffsetX = 0f
     var faceOffsetY = 0f
     var faceScaleBoost = 0f
+    var updatePulseBlend = 0f
+    var updatePulsePhase = 0f
     var centerYFrac = 0.43f
 
     // Smoothly damped semantic sentiment & conversational context channels
@@ -205,6 +207,7 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
         motion: MotionState,
         context: StarFieldContext,
         faceGaze: FaceGazeState = FaceGazeState(),
+        isUpdatePulseActive: Boolean = false,
         targetCenterYFraction: Float = 0.43f
     ) {
         val dt = dtRaw.coerceIn(0.001f, 0.05f)
@@ -324,13 +327,18 @@ internal class StarFieldSimState(initialForm: AvatarForm) {
             (if (isThinking) 0.40f else 0f) + smoothVoice * 0.28f
         filamentPhase = (filamentPhase + dt * filamentRate) % 1f
 
-        // Periodic soft acoustic/semantic ripple when actively listening, speaking, or thinking
+        // Smooth gentle breathing beacon whenever an app update is available or being installed
+        updatePulseBlend = damp(updatePulseBlend, if (isUpdatePulseActive) 1f else 0f, 2.2f, dt)
+        updatePulsePhase = wrapAngle(updatePulsePhase + dt * (TWO_PI / 2.6f))
+
+        // Periodic soft acoustic/semantic ripple when actively listening, speaking, thinking, or update ready
         lastAmbientSparkTimer += dt
         val rippleInterval = when {
             isSpeaking && smoothOutput > 0.14f -> 0.95f
             isListening -> 1.65f
             isThinking || wAgentic > 0.5f -> 1.45f
             wUrgent > 0.5f -> 1.25f
+            isUpdatePulseActive -> 2.6f
             else -> 999f
         }
         if (lastAmbientSparkTimer >= rippleInterval) {
@@ -412,10 +420,38 @@ internal fun DrawScope.renderStarField(
             .coerceIn(cloudRadius * 0.68f, size.height * 0.62f)
     )
 
+    val updateWave = (sin(sim.updatePulsePhase) + 1f) * 0.5f
+    val updatePulse = sim.updatePulseBlend * updateWave
+
     val isListening = mood == AvatarMood.LISTENING || sim.smoothInput > 0.04f
     val isSpeaking = mood == AvatarMood.SPEAKING || sim.smoothOutput > 0.04f
     val isThinking = mood == AvatarMood.THINKING || liveState == LiveConnectionState.CONNECTING
     val sleepyDim = if (mood == AvatarMood.SLEEPY) 0.72f else 1.0f
+
+    // 0. Rich midnight dark-blue celestial backdrop (pulses gently in cerulean-sapphire when an app update is ready/installing)
+    val bgTop = lerp(Color(0xFF06112B), Color(0xFF0B2252), updatePulse * 0.70f)
+    val bgMid = lerp(Color(0xFF040B1F), Color(0xFF08193D), updatePulse * 0.65f)
+    val bgEdge = lerp(Color(0xFF020614), Color(0xFF040D24), updatePulse * 0.55f)
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(bgTop, bgMid, bgEdge)
+        )
+    )
+    val ambientGlowRadius = maxOf(size.width, size.height) * (0.68f + updatePulse * 0.14f)
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                lerp(Color(0xFF10285C), Color(0xFF1E5299), updatePulse * 0.85f)
+                    .copy(alpha = (0.48f + updatePulse * 0.24f) * sleepyDim),
+                Color(0xFF09173B).copy(alpha = (0.24f + updatePulse * 0.14f) * sleepyDim),
+                Color.Transparent
+            ),
+            center = center,
+            radius = ambientGlowRadius
+        ),
+        radius = ambientGlowRadius,
+        center = center
+    )
 
     // Semantic color tint blended seamlessly with the user's selected persona palette
     val semanticTint = computeSemanticTint(sim, palette, mood, isListening)
@@ -444,7 +480,8 @@ internal fun DrawScope.renderStarField(
 
     // 2. Soft volumetric iridescent nebula veil (3 drifting translucent wisps, zero hard edge)
     val nebulaBreath = 1.0f + sin(sim.breathAngle) * (0.045f + sim.warmth * 0.03f) +
-        sim.smoothOutput * 0.22f - sim.smoothInput * 0.06f + sim.surgeEnergy * 0.08f
+        sim.smoothOutput * 0.22f - sim.smoothInput * 0.06f + sim.surgeEnergy * 0.08f +
+        updatePulse * 0.14f
     val veil1Color = sampleSemanticColor(
         t = (sim.shimmerPhase + 0.05f) % 1f,
         paletteTint = palette.primary,
@@ -589,6 +626,7 @@ internal fun DrawScope.renderStarField(
             isListening -> 0.90f - sim.smoothInput * 0.08f + sin(sim.breathAngle * 1.5f + s.phase) * 0.025f
             else -> 1.0f + sin(sim.breathAngle + s.phase * 0.5f) * (0.042f + sim.warmth * 0.032f)
         } + sim.surgeEnergy * 0.08f * (0.5f + s.shellRadius) +
+            updatePulse * 0.09f * (0.65f + s.shellRadius * 0.5f) +
             shakeBoost * sin(sim.breathAngle * 6f + s.phase) +
             sim.wUrgent * 0.04f * sin(sim.flowTime * 5.2f + s.phase)
 
@@ -740,12 +778,16 @@ internal fun DrawScope.renderStarField(
             tintWeight = semanticTintWeight,
             valence = sim.valence
         )
-        val starColor = lerp(baseStarColor, Color.White, 0.18f)
+        val starColor = lerp(
+            lerp(baseStarColor, Color(0xFF66D4FF), updatePulse * 0.28f),
+            Color.White,
+            0.18f + updatePulse * 0.10f
+        )
 
         val voiceBoost = if (s.tier == 0) {
-            1f + sim.smoothVoice * 0.42f + sim.surgeEnergy * 0.18f + proudLift
+            1f + sim.smoothVoice * 0.42f + sim.surgeEnergy * 0.18f + proudLift + updatePulse * 0.22f
         } else {
-            1f + sim.smoothVoice * 0.22f + sim.surgeEnergy * 0.10f
+            1f + sim.smoothVoice * 0.22f + sim.surgeEnergy * 0.10f + updatePulse * 0.14f
         }
         val coreR = s.baseSize * scaleFactor * depthScale * voiceBoost
         val pos = Offset(sx, sy)
@@ -995,13 +1037,15 @@ private fun generateDeepFieldStars(): List<DeepFieldStar> {
 }
 
 private val IRIDESCENT_STOPS = arrayOf(
-    Color(0xFF5CEFFF), // Luminous opalescent cyan
-    Color(0xFF8AA8FF), // Moonstone periwinkle
+    Color(0xFF3FA9FF), // Electric celestial sapphire blue
+    Color(0xFF66C7FF), // Luminous sky-cerulean blue
+    Color(0xFF3D7BFF), // Deep royal cobalt blue
+    Color(0xFF8AA8FF), // Moonstone periwinkle blue
     Color(0xFFC98CFF), // Prism violet
-    Color(0xFFFF9BE0), // Iridescent rose-opal
-    Color(0xFFFFDF9E), // Champagne starlight gold
-    Color(0xFF6EFFD0), // Aurora mint
-    Color(0xFF5CEFFF)  // Wrap cleanly
+    Color(0xFFA6E3FF), // Ice-blue starlight
+    Color(0xFFFFDF9E), // Champagne starlight gold glint
+    Color(0xFF5CEFFF), // Opalescent cyan-blue
+    Color(0xFF3FA9FF)  // Wrap cleanly
 )
 
 private fun sampleSemanticColor(

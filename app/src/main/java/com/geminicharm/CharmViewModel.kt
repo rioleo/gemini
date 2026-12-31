@@ -106,6 +106,7 @@ data class CharmUiState(
     val appSigningSha1: String = "",
     val bridgeStatus: String? = null,
     val isBridgeBusy: Boolean = false,
+    val isApkUpdateBusy: Boolean = false,
     val pendingApkUpdate: PendingApkUpdate? = null,
     val selfRules: List<LunaSelfRule> = emptyList(),
     val starFieldContext: StarFieldContext = StarFieldContext()
@@ -1129,13 +1130,19 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 // 2. Otherwise download the newer APK from the bridge (falling back to cachedLocal if download fails)
-                _uiState.update { it.copy(isBridgeBusy = true, bridgeStatus = "Downloading Luna update APK...") }
+                _uiState.update {
+                    it.copy(
+                        isBridgeBusy = true,
+                        isApkUpdateBusy = true,
+                        bridgeStatus = "Downloading Luna update APK..."
+                    )
+                }
                 val res = antigravityBridge.downloadLatestApk(
                     cfg.antigravityBridgeUrl,
                     cfg.antigravityBridgeToken
                 )
                 res.onSuccess { downloaded ->
-                    _uiState.update { it.copy(isBridgeBusy = false) }
+                    _uiState.update { it.copy(isBridgeBusy = false, isApkUpdateBusy = false) }
                     launchPendingApkInstaller(
                         apkFile = downloaded.file,
                         updatedMs = health?.apkUpdatedMs ?: System.currentTimeMillis(),
@@ -1147,6 +1154,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 isBridgeBusy = false,
+                                isApkUpdateBusy = false,
                                 bridgeStatus = "Using locally downloaded APK..."
                             )
                         }
@@ -1158,11 +1166,18 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     } else {
                         val msg = err.message ?: "Update failed"
-                        _uiState.update { it.copy(isBridgeBusy = false, bridgeStatus = msg) }
+                        _uiState.update {
+                            it.copy(
+                                isBridgeBusy = false,
+                                isApkUpdateBusy = false,
+                                bridgeStatus = msg
+                            )
+                        }
                         showBanner(msg.take(65))
                     }
                 }
             } finally {
+                _uiState.update { it.copy(isApkUpdateBusy = false) }
                 isUpdateCheckRunning.set(false)
             }
         }
@@ -1295,6 +1310,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isBridgeBusy = if (manualTest) true else it.isBridgeBusy,
+                        isApkUpdateBusy = true,
                         bridgeStatus = "New Luna APK detected — downloading..."
                     )
                 }
@@ -1307,13 +1323,17 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isBridgeBusy = false,
+                        isApkUpdateBusy = false,
                         bridgeStatus = if (manualTest) "${health.message} • $msg" else msg
                     )
                 }
                 if (!manualTest) showBanner(msg.take(60))
             }.onSuccess { apk ->
-                if (manualTest) {
-                    _uiState.update { it.copy(isBridgeBusy = false) }
+                _uiState.update {
+                    it.copy(
+                        isBridgeBusy = if (manualTest) false else it.isBridgeBusy,
+                        isApkUpdateBusy = false
+                    )
                 }
                 val latest = _uiState.value
                 val shouldDefer = !manualTest && (

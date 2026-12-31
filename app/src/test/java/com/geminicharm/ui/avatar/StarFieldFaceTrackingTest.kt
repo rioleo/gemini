@@ -67,4 +67,39 @@ class StarFieldFaceTrackingTest {
         }
         assertTrue("Expected star cluster to recenter (< 0.12), got ${sim.faceOffsetX}", kotlin.math.abs(sim.faceOffsetX) < 0.12f)
     }
+
+    @Test
+    fun updatePulseRampsUpWhenUpdateActiveAndDecaysWhenCleared() {
+        val sim = StarFieldSimState(AvatarForm.STARLIGHT_ORB)
+        val ctx = StarFieldContext()
+        val neutralMotion = MotionState(gravityX = 0f, gravityY = 7.5f)
+
+        repeat(90) {
+            sim.step(
+                dtRaw = 1f / 60f,
+                mood = AvatarMood.CALM,
+                liveState = LiveConnectionState.DISCONNECTED,
+                inputLevel = 0f,
+                outputLevel = 0f,
+                motion = neutralMotion,
+                context = ctx,
+                isUpdatePulseActive = true
+            )
+        }
+        assertTrue("Expected updatePulseBlend > 0.85, got ${sim.updatePulseBlend}", sim.updatePulseBlend > 0.85f)
+
+        repeat(150) {
+            sim.step(
+                dtRaw = 1f / 60f,
+                mood = AvatarMood.CALM,
+                liveState = LiveConnectionState.DISCONNECTED,
+                inputLevel = 0f,
+                outputLevel = 0f,
+                motion = neutralMotion,
+                context = ctx,
+                isUpdatePulseActive = false
+            )
+        }
+        assertTrue("Expected updatePulseBlend < 0.08 after clearing, got ${sim.updatePulseBlend}", sim.updatePulseBlend < 0.08f)
+    }
 }
