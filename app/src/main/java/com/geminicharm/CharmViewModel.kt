@@ -165,6 +165,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     private var moodResetJob: Job? = null
     private var bannerResetJob: Job? = null
     private var updatePushJob: Job? = null
+    private var activeDelegationJob: Job? = null
     private val isUpdateCheckRunning = AtomicBoolean(false)
     @Volatile
     private var isForegrounded: Boolean = false
@@ -1781,6 +1782,28 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val verbatimUser = captureVerbatimUserMessage()
         val recentCtx = buildRecentConversationContext(verbatimUser)
         val isVisionOpen = _uiState.value.cameraVisionEnabled
+
+        // Anti-race guard: when live camera vision is already active, immediate visual scene questions
+        // (e.g. "what am I making?") are answered directly by Gemini Live from the live video stream —
+        // do NOT fire a competing background Antigravity task that could guess from desktop workspace files.
+        if (LunaMediaIntentGate.shouldHandleLocallyWithLiveVision(
+                userMessage = verbatimUser,
+                goal = goal,
+                selfModify = selfModify,
+                hasLiveCameraOpen = isVisionOpen,
+                requestedAudio = includeAudio,
+                requestedVideo = includeVideo
+            )
+        ) {
+            Log.d("CharmViewModel", "Suppressed redundant Antigravity delegation while live camera vision is active: '$goal'")
+            return org.json.JSONObject()
+                .put("status", "handled_locally_by_live_vision")
+                .put(
+                    "guidance",
+                    "Live camera vision is already active—answer the user directly from what you see in the live camera feed without delegating to Antigravity."
+                )
+        }
+
         val mediaPlan = LunaMediaIntentGate.resolve(
             userMessage = verbatimUser,
             goal = goal,
@@ -1803,7 +1826,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         val clampedVideoSec = mediaPlan.videoSeconds
         ensureFallbackTts()
 
-        viewModelScope.launch {
+        // Cancel any superseded in-flight delegation so stale replies never barge in over a newer request
+        activeDelegationJob?.cancel()
+        activeDelegationJob = viewModelScope.launch {
             var audioWavBytes: ByteArray? = initialPttAudioWav
             var photoBytes: ByteArray? = if (mediaPlan.attachPhoto) freshCameraFrames.lastOrNull() else null
             var videoMp4Bytes: ByteArray? = null

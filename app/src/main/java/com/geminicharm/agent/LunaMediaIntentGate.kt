@@ -1,11 +1,13 @@
 package com.geminicharm.agent
 
 /**
- * Deterministic token-saving gate for multimodal Antigravity delegations.
+ * Deterministic token-saving and anti-race gate for multimodal Antigravity delegations.
  *
- * Ensures Luna NEVER wastes upload bandwidth or Antigravity multimodal tokens by attaching
- * raw audio WAVs, camera photos, or video clips unless the user's request explicitly mentions
- * hearing/audio/music/songs/tunes, seeing/looking-at/photos, or video/clips/motion.
+ * 1. Prevents double-answer race conditions when Gemini Live's camera is already active
+ *    (e.g., user points camera at food and asks "what am I making?" — Gemini Live already
+ *    sees the live video feed and must answer locally instead of also firing Antigravity).
+ * 2. Ensures Luna NEVER wastes upload bandwidth or Antigravity multimodal tokens by attaching
+ *    raw audio WAVs, camera photos, or video clips unless the user's request explicitly needs them.
  */
 data class ResolvedMediaAttachment(
     val attachAudio: Boolean,
@@ -87,6 +89,31 @@ object LunaMediaIntentGate {
         option = RegexOption.IGNORE_CASE
     )
 
+    // Deictic / present-scene cues that refer to what is physically in front of an OPEN camera
+    private val LIVE_CAMERA_SCENE_CUES = Regex(
+        pattern = "\\b(" +
+            "this|that|here|these|those|making|cooking|baking|eating|drinking|holding|" +
+            "wearing|building|drawing|painting|pointing|front of me|on the stove|on the table|in my hand" +
+            ")\\b",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    // Explicit signals that the user genuinely needs remote desktop/MCP/Workspace/coding help
+    private val EXPLICIT_REMOTE_ESCALATION_CUES = Regex(
+        pattern = "\\b(" +
+            "antigravity|gmail|email|emails|inbox|calendar|schedule|drive|google doc|google docs|" +
+            "sheet|sheets|slides|slack|notion|linear|github|git|repo|code|codebase|kotlin|android|apk|" +
+            "plugin|install|browser|website|order|buy|book|reservation|save to|add to|send to|" +
+            "search online|look up online|web search|research|compare prices|file|folder|terminal|desktop" +
+            ")\\b",
+        option = RegexOption.IGNORE_CASE
+    )
+
+    private val NON_VISUAL_TASK_KEYWORDS = Regex(
+        pattern = "\\b(calendar|email|gmail|inbox|thursday|friday|monday|tuesday|wednesday|schedule|apk|gradle|codebase)\\b",
+        option = RegexOption.IGNORE_CASE
+    )
+
     fun mentionsAudioIntent(text: String): Boolean {
         if (text.isBlank()) return false
         return AUDIO_KEYWORDS.containsMatchIn(text)
@@ -108,16 +135,40 @@ object LunaMediaIntentGate {
     }
 
     /**
+     * Returns true when live camera vision is already open and streaming to Gemini Live AND the
+     * user's query is an immediate visual/scene question (e.g. "can you tell me what I'm making?")
+     * that does NOT require remote Antigravity tools, Workspace, coding, or audio identification.
+     *
+     * Blocking redundant Antigravity delegation in this case eliminates the double-answer race
+     * condition (where Gemini Live answers from the camera while Antigravity guesses from workspace files).
+     */
+    fun shouldHandleLocallyWithLiveVision(
+        userMessage: String,
+        goal: String,
+        selfModify: Boolean,
+        hasLiveCameraOpen: Boolean,
+        requestedAudio: Boolean,
+        requestedVideo: Boolean
+    ): Boolean {
+        if (!hasLiveCameraOpen || selfModify) return false
+        val combined = "$userMessage $goal".trim()
+        if (combined.isBlank()) return false
+        if (EXPLICIT_REMOTE_ESCALATION_CUES.containsMatchIn(combined)) return false
+        if (requestedAudio && mentionsAudioIntent(combined)) return false
+        if (requestedVideo && mentionsVideoIntent(combined)) return false
+        return mentionsPhotoIntent(combined) || LIVE_CAMERA_SCENE_CUES.containsMatchIn(combined)
+    }
+
+    /**
      * Resolves which media modalities should actually be captured and transmitted.
      * Even if the LLM sets includeAudio/includePhoto/includeVideo=true (or live vision is open),
      * media is suppressed unless the combined user message + delegated goal explicitly references
-     * that modality (or is an explicit retry/follow-up to a recent audio/song turn).
+     * that modality (or is an explicit retry/follow-up to a recent audio/song turn, or an
+     * escalated deictic scene request while live camera is open).
      *
      * Adapts ambient audio capture length by context:
      * - Songs/music capture longer snippets (18-24s, up to 28s) so melodies/lyrics arrive intact.
      * - Non-song sounds/noises capture shorter snippets (5-8s, up to 10s).
-     * Captured audio is then trimmed by [com.geminicharm.audio.AudioClipTrimmer] to strip
-     * leading/trailing silence and steady room noise.
      */
     fun resolve(
         userMessage: String,
@@ -136,6 +187,11 @@ object LunaMediaIntentGate {
         val isRetryFollowUp = contextMentionsAudio && AUDIO_RETRY_OR_EXTEND_KEYWORDS.containsMatchIn(combined)
         val explicitVideo = mentionsVideoIntent(combined)
         val explicitPhoto = mentionsPhotoIntent(combined)
+        val liveScenePhoto = hasLiveCameraOpen &&
+            !explicitAudio &&
+            !isRetryFollowUp &&
+            LIVE_CAMERA_SCENE_CUES.containsMatchIn(combined) &&
+            !NON_VISUAL_TASK_KEYWORDS.containsMatchIn(combined)
 
         val attachAudio = (requestedAudio || requestedAmbientAudioSeconds > 0 || explicitAudio || isRetryFollowUp) &&
             (explicitAudio || isRetryFollowUp)
@@ -163,7 +219,10 @@ object LunaMediaIntentGate {
         }
 
         val attachVideo = (requestedVideo || explicitVideo) && explicitVideo
-        val attachPhoto = !attachVideo && ((requestedPhoto || hasLiveCameraOpen || explicitPhoto) && explicitPhoto)
+        val attachPhoto = !attachVideo && (
+            ((requestedPhoto || hasLiveCameraOpen || explicitPhoto) && explicitPhoto) ||
+                liveScenePhoto
+            )
 
         return ResolvedMediaAttachment(
             attachAudio = attachAudio,

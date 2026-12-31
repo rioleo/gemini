@@ -183,4 +183,43 @@ class LunaMediaIntentGateTest {
             assertFalse("Unexpected media attachment for idiom: '$phrase'", plan.hasAnyMedia)
         }
     }
+
+    @Test
+    fun handlesVisualSceneQuestionLocallyWhenLiveCameraIsOpen() {
+        // Exact user bug: camera open pointed at oyakodon, user asks "can you tell me what I'm making"
+        val shouldHandleLocally = LunaMediaIntentGate.shouldHandleLocallyWithLiveVision(
+            userMessage = "Can you tell me what I'm making?",
+            goal = "Tell the user what they are making",
+            selfModify = false,
+            hasLiveCameraOpen = true,
+            requestedAudio = false,
+            requestedVideo = false
+        )
+        assertTrue("Live camera visual question must be handled locally without Antigravity race", shouldHandleLocally)
+
+        // When user DOES explicitly ask Antigravity / Google Drive while camera is open, allow delegation AND attach live photo
+        val explicitEscalationLocal = LunaMediaIntentGate.shouldHandleLocallyWithLiveVision(
+            userMessage = "Ask Antigravity to save a recipe for what I'm making to my Google Drive",
+            goal = "Save a recipe for what the user is cooking to Google Drive",
+            selfModify = false,
+            hasLiveCameraOpen = true,
+            requestedAudio = false,
+            requestedVideo = false
+        )
+        assertFalse("Explicit Antigravity/Drive escalation should delegate", explicitEscalationLocal)
+
+        val escalatedPlan = LunaMediaIntentGate.resolve(
+            userMessage = "Ask Antigravity to save a recipe for what I'm making to my Google Drive",
+            goal = "Save a recipe for what the user is cooking to Google Drive",
+            requestedAudio = false,
+            requestedAmbientAudioSeconds = 0,
+            requestedPhoto = false,
+            requestedVideo = false,
+            requestedVideoSeconds = 5,
+            hasLiveCameraOpen = true
+        )
+        assertTrue("Escalated live-camera cooking request must attach the live photo", escalatedPlan.attachPhoto)
+        assertFalse(escalatedPlan.attachAudio)
+        assertFalse(escalatedPlan.attachVideo)
+    }
 }

@@ -471,7 +471,11 @@ def build_prompt_for_antigravity(
         if _CODE_MENTION_RE.search(f"{clean_user} {goal}")
         else ""
     )
-    media_hint = "Inspect attached media via `read_file` first. " if media else ""
+    media_hint = (
+        "CRITICAL: Attached camera/audio media shows what is physically in front of the user right now—inspect it via `read_file` first and answer based on the media, NOT software projects in the workspace. "
+        if media
+        else ""
+    )
     return (
         safety_header
         + repo_hint
