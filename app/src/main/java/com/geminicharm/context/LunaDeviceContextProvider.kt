@@ -237,6 +237,10 @@ class LunaDeviceContextProvider(private val context: Context) {
         }.getOrDefault("unknown")
 
         val timeFmt = SimpleDateFormat("EEEE, MMM d, yyyy h:mm a", Locale.getDefault())
+        val ignoringBatteryOpt = runCatching {
+            val pm = context.getSystemService(android.os.PowerManager::class.java)
+            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        }.getOrDefault(false)
 
         return JSONObject()
             .put("device_manufacturer", Build.MANUFACTURER)
@@ -246,6 +250,7 @@ class LunaDeviceContextProvider(private val context: Context) {
             .put("timezone", TimeZone.getDefault().id)
             .put("battery_percent", batteryPercent)
             .put("is_charging", isCharging)
+            .put("battery_unrestricted", ignoringBatteryOpt)
             .put("network", networkType)
             .put("free_storage", freeStorageGb)
             .put("accounts_count", accountsArr.length())

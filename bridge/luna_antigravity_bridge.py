@@ -417,6 +417,7 @@ def build_prompt_for_antigravity(
     recent_context: str = "",
     media: dict = None,
     memory_block: str = "",
+    open_gaps: list = None,
 ) -> str:
     # Compact, high-signal prompt: never truncates user_message or goal, but eliminates redundant boilerplate.
     safety_header = (
@@ -454,11 +455,20 @@ def build_prompt_for_antigravity(
         media_block = "\n".join(lines) + "\n\n"
 
     if self_modify:
+        gaps_block = ""
+        if open_gaps:
+            gap_lines = ["Open capability gaps / prior failures from Luna's feedback loop:"]
+            for g in open_gaps[:6]:
+                tool_part = f" (tool={g['toolName']})" if g.get("toolName") else ""
+                detail_part = f" — {g['errorDetail']}" if g.get("errorDetail") else ""
+                gap_lines.append(f"- [{g.get('category', 'FAILED_TOOL')}] {g.get('summary', '')}{tool_part}{detail_part}")
+            gaps_block = "\n".join(gap_lines) + "\n\n"
         return (
             safety_header
             + f"Self-upgrade Gemini Luna ({REPO_ROOT}):\n"
             + verbatim_block
             + f"Request:\n{goal}\n\n"
+            + gaps_block
             + media_block
             + ltm_block
             + context_block
@@ -582,6 +592,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     apk_mtime_by_task: dict = {}
     created_at_by_task: dict = {}
     task_user_text_by_task: dict = {}
+    task_self_modify_by_task: dict = {}
     ingested_tasks: set = set()
     _apk_hash_cache: dict = {}
     apk_broadcaster = None
@@ -672,6 +683,13 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.memory_store.bootstrap_bundle())
             return
 
+        if self.path == "/feedback/gaps" or self.path.startswith("/feedback/gaps?"):
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            self._send_json(200, {"openGaps": self.memory_store.list_open_gaps(limit=15)})
+            return
+
         if self.path == "/apk/latest":
             if not APK_PATH.exists():
                 self._send_json(404, {"error": "No built debug APK found yet"})
@@ -744,6 +762,11 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                                         source="antigravity",
                                         thread_id=conv_id,
                                     )
+                                except Exception:
+                                    pass
+                            if self.task_self_modify_by_task.get(conv_id) and apk_updated:
+                                try:
+                                    self.memory_store.resolve_gaps(resolution_note=final_reply)
                                 except Exception:
                                     pass
                         self._send_json(
@@ -909,6 +932,41 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"deleted": changed})
             return
 
+        if self.path == "/feedback/log":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=131_072)
+            if body is None:
+                return
+            summary = str(body.get("summary", "")).strip()
+            if not summary:
+                self._send_json(400, {"error": "Missing summary"})
+                return
+            res = self.memory_store.record_gap(
+                summary=summary,
+                category=str(body.get("category", "FAILED_TOOL")),
+                user_request=str(body.get("userRequest", "")),
+                tool_name=str(body.get("toolName", "")),
+                error_detail=str(body.get("errorDetail", "")),
+            )
+            self._send_json(200, res)
+            return
+
+        if self.path == "/feedback/resolve":
+            if self.memory_store is None:
+                self._send_json(503, {"error": "Memory store unavailable"})
+                return
+            body = self._read_json_body(max_bytes=65_536)
+            if body is None:
+                return
+            resolved = self.memory_store.resolve_gaps(
+                gap_ids=body.get("ids"),
+                resolution_note=str(body.get("note", "")),
+            )
+            self._send_json(200, {"resolved": resolved})
+            return
+
         if self.path != "/delegate":
             self._send_json(404, {"error": "Unknown route"})
             return
@@ -938,11 +996,17 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             requested_model=requested_model,
         )
         memory_block = ""
+        open_gaps = []
         if self.memory_store is not None:
             try:
                 memory_block = self.memory_store.build_prompt_memory_block(f"{user_message} {goal}")
             except Exception:
                 memory_block = ""
+            if self_modify:
+                try:
+                    open_gaps = self.memory_store.list_open_gaps(limit=6)
+                except Exception:
+                    open_gaps = []
         prompt_text = build_prompt_for_antigravity(
             goal=goal,
             self_modify=self_modify,
@@ -950,6 +1014,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             recent_context=recent_context,
             media=media_info,
             memory_block=memory_block,
+            open_gaps=open_gaps,
         )
 
         clean_title_source = " ".join((user_message or goal).split())
@@ -972,6 +1037,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             self.apk_mtime_by_task[conv_id] = APK_PATH.stat().st_mtime if APK_PATH.exists() else 0.0
             self.created_at_by_task[conv_id] = time.time()
             self.task_user_text_by_task[conv_id] = user_message or goal
+            self.task_self_modify_by_task[conv_id] = self_modify
             self._send_json(
                 200,
                 {

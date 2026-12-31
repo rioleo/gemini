@@ -2,9 +2,11 @@ package com.geminicharm.live
 
 import android.util.Base64
 import android.util.Log
+import com.geminicharm.model.CapabilityGapStatus
 import com.geminicharm.model.CharmPersona
 import com.geminicharm.model.CharmTask
 import com.geminicharm.model.LiveConnectionState
+import com.geminicharm.model.LunaCapabilityGap
 import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.model.LunaSelfRule
 import com.geminicharm.model.MemoryFact
@@ -70,7 +72,8 @@ class GeminiLiveClient(
         selfRules: List<LunaSelfRule>,
         safetyLevel: SafetyLevel,
         deviceContextSnapshot: String,
-        recentEpisodes: List<String> = emptyList()
+        recentEpisodes: List<String> = emptyList(),
+        capabilityGaps: List<LunaCapabilityGap> = emptyList()
     ) {
         disconnect()
         if (apiKey.isBlank()) {
@@ -94,7 +97,7 @@ class GeminiLiveClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.d(TAG, "WebSocket opened, sending setup for $modelName")
                 val setupPayload = buildSetupJson(
-                    modelName, persona, memories, tasks, selfRules, safetyLevel, deviceContextSnapshot, recentEpisodes
+                    modelName, persona, memories, tasks, selfRules, safetyLevel, deviceContextSnapshot, recentEpisodes, capabilityGaps
                 )
                 webSocket.send(setupPayload.toString())
             }
@@ -304,7 +307,8 @@ class GeminiLiveClient(
         selfRules: List<LunaSelfRule>,
         safetyLevel: SafetyLevel,
         deviceContextSnapshot: String,
-        recentEpisodes: List<String> = emptyList()
+        recentEpisodes: List<String> = emptyList(),
+        capabilityGaps: List<LunaCapabilityGap> = emptyList()
     ): JSONObject {
         val cleanModel = if (modelName.startsWith("models/")) modelName else "models/$modelName"
 
@@ -331,6 +335,14 @@ class GeminiLiveClient(
             selfRules.joinToString("\n") { "- ${it.rule}" }
         }
 
+        val openGapsBlock = capabilityGaps
+            .filter { it.status != CapabilityGapStatus.RESOLVED }
+            .take(5)
+            .let { list ->
+                if (list.isEmpty()) "None logged."
+                else list.joinToString("\n") { "- [${it.category.label}] ${it.summary}${if (it.errorDetail.isNotBlank()) " (${it.errorDetail})" else ""}" }
+            }
+
         val safePersona = LunaSafetyGuard.sanitizeCustomPersonaPrompt(persona.customPrompt)
         val systemText = """
             ${LunaSafetyGuard.buildSafetyConstitution(safetyLevel)}
@@ -345,6 +357,8 @@ class GeminiLiveClient(
               2. If findings are empty/incomplete OR deeper Workspace/desktop/browser context could exist, proactively call `delegate_to_antigravity(goal, self_modify=false)` to check via the owner's remote Antigravity host before concluding nothing is happening!
               3. When reporting results, be transparent about which sources you checked.
             - NEVER refuse a safe user command by claiming "I can't" or "I don't have access to that." Always figure out how to accomplish the task using your general-purpose primitives!
+            - SYSTEM SETTINGS NAVIGATION: To open Android OS or app settings (e.g. app battery/unrestricted settings, app info, Wi-Fi, Bluetooth, display, sound, notifications, accessibility), prefer `open_system_settings(section, app_package)` over raw intents.
+            - SELF-IMPROVEMENT FEEDBACK LOOP: Tool failures and capability walls are logged automatically, and you can also call `log_capability_gap(...)` whenever you hit a missing tool, incomplete data, or mistake. When the user asks you to fix/learn from past failures or evolve yourself, call `evolve_from_failures(focus_note)` (or `delegate_to_antigravity(self_modify=true)`) so Antigravity patches the code, rebuilds the APK, and pushes the update here.
             - SINGLE-RESPONDER RULE (NO DOUBLE-ANSWERS): Never answer a question yourself AND also fire `delegate_to_antigravity` for the same question! When your live camera is open and the user asks about what is physically in front of them (e.g., "what am I making?", "what is this?", "read this"), answer directly from the live camera feed and DO NOT call `delegate_to_antigravity` unless they explicitly ask to save, research, or run something on Antigravity/Workspace/web.
             - REMOTE ANTIGRAVITY SUPERPOWER: For heavy coding, browser automation, deep Workspace/MCP research, identifying songs/sounds, OR whenever the user asks you to fix/redesign/upgrade yourself, call `delegate_to_antigravity(goal, self_modify, include_audio, ambient_audio_seconds, include_photo, include_video, video_seconds)` and `install_luna_self_update`. MULTIMODAL TOKEN EFFICIENCY: Leave `include_audio`, `include_photo`, and `include_video` all `false` by default for normal text/calendar/email/coding tasks so you never waste tokens. ONLY set `include_audio=true` (and `ambient_audio_seconds=18-24` for songs/music, or `5-8` for short non-song sounds) if the user explicitly mentions hearing, audio, a song, music, tune, or sound; ONLY set `include_photo=true` if they explicitly mention seeing, looking, a photo, picture, or camera; ONLY set `include_video=true` (and optional `video_seconds`, 2-10s) if they explicitly mention video, a clip, or motion. Luna also receives instant push notifications over Server-Sent Events (`/events`) from the Antigravity Bridge whenever a newer APK is built, downloads it automatically, and opens Android's PackageInstaller confirmation prompt (requiring only a single tap from the user, per Android OS security). CRITICAL: NEVER shorten, paraphrase, or truncate the user's message when delegating—pass their complete verbatim request. When you later receive a `[REMOTE ANTIGRAVITY RESULT]` message, relay Antigravity's findings directly to the user right away.
             - LONG-TERM MEMORY (MONTHS & YEARS): Whenever the user mentions something from past conversations, earlier weeks/months/years, people, projects, or asks "do you remember...", call `recall_long_term_memory(query)` first to search your persistent SQLite memory vault. Whenever the user shares a durable preference, personal fact, family detail, or ongoing project worth remembering long-term, proactively call `remember_fact(key, value)`.
@@ -352,6 +366,9 @@ class GeminiLiveClient(
 
             Your self-authored operating rules:
             $selfRulesBlock
+
+            Open capability gaps / failure logs (self-improvement queue):
+            $openGapsBlock
 
             Live owner & device context:
             ${deviceContextSnapshot.ifBlank { "Personal device context disabled by user." }}

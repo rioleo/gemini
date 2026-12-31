@@ -260,6 +260,23 @@ class LunaMemoryStore:
                 END;
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS capability_gaps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category TEXT NOT NULL DEFAULT 'FAILED_TOOL',
+                    summary TEXT NOT NULL,
+                    user_request TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    error_detail TEXT NOT NULL DEFAULT '',
+                    dedupe_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at INTEGER NOT NULL,
+                    resolved_at INTEGER
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_gaps_status ON capability_gaps(status, created_at DESC);")
             self._conn.commit()
 
     def remember(
@@ -598,6 +615,105 @@ class LunaMemoryStore:
                 for r in rows
             ]
 
+    def record_gap(
+        self,
+        summary: str,
+        category: str = "FAILED_TOOL",
+        user_request: str = "",
+        tool_name: str = "",
+        error_detail: str = "",
+        timestamp: int = None,
+    ) -> dict:
+        clean_sum = " ".join(str(summary).split()).strip()[:240]
+        if not clean_sum:
+            return {"status": "ignored", "reason": "empty"}
+        cat = str(category or "FAILED_TOOL").strip().upper()[:40]
+        req = " ".join(str(user_request).split()).strip()[:280]
+        tool = str(tool_name or "").strip()[:80]
+        detail = " ".join(str(error_detail).split()).strip()[:280]
+        now = int(timestamp if timestamp is not None else time.time())
+        dhash = _content_hash(f"{cat}|{tool}|{clean_sum}")
+
+        with self._lock:
+            cur = self._conn.cursor()
+            existing = cur.execute(
+                "SELECT id FROM capability_gaps WHERE dedupe_hash = ? AND status = 'open' AND created_at >= ? LIMIT 1",
+                (dhash, now - 600),
+            ).fetchone()
+            if existing:
+                cur.execute(
+                    "UPDATE capability_gaps SET user_request = ?, error_detail = ?, created_at = ? WHERE id = ?",
+                    (req, detail, now, existing["id"]),
+                )
+                self._conn.commit()
+                return {"status": "updated", "id": existing["id"], "summary": clean_sum}
+
+            cur.execute(
+                """
+                INSERT INTO capability_gaps(category, summary, user_request, tool_name, error_detail, dedupe_hash, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                """,
+                (cat, clean_sum, req, tool, detail, dhash, now),
+            )
+            gap_id = cur.lastrowid
+            self._conn.commit()
+            return {"status": "recorded", "id": gap_id, "category": cat, "summary": clean_sum}
+
+    def list_open_gaps(self, limit: int = 10) -> list:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, category, summary, user_request, tool_name, error_detail, created_at
+                FROM capability_gaps
+                WHERE status = 'open'
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(30, int(limit))),),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "category": r["category"],
+                    "summary": r["summary"],
+                    "userRequest": r["user_request"],
+                    "toolName": r["tool_name"],
+                    "errorDetail": r["error_detail"],
+                    "date": dt.datetime.fromtimestamp(r["created_at"]).strftime("%Y-%m-%d"),
+                }
+                for r in rows
+            ]
+
+    def resolve_gaps(self, gap_ids: list = None, resolution_note: str = "") -> int:
+        now = int(time.time())
+        with self._lock:
+            cur = self._conn.cursor()
+            if gap_ids:
+                clean_ids = [int(x) for x in gap_ids if str(x).isdigit()]
+                if not clean_ids:
+                    return 0
+                placeholders = ",".join("?" for _ in clean_ids)
+                cur.execute(
+                    f"UPDATE capability_gaps SET status = 'resolved', resolved_at = ? WHERE status = 'open' AND id IN ({placeholders})",
+                    [now] + clean_ids,
+                )
+            else:
+                cur.execute(
+                    "UPDATE capability_gaps SET status = 'resolved', resolved_at = ? WHERE status = 'open'",
+                    (now,),
+                )
+            changed = cur.rowcount
+            self._conn.commit()
+        if changed > 0 and resolution_note.strip():
+            self.remember(
+                content=f"Self-upgrade resolved {changed} capability gap(s): {resolution_note.strip()[:220]}",
+                category="project",
+                key="last_self_evolution_fix",
+                importance=4,
+                source="antigravity_self_improve",
+            )
+        return changed
+
     def stats(self) -> dict:
         with self._lock:
             mem_count = self._conn.execute("SELECT COUNT(*) FROM memories WHERE status = 'active'").fetchone()[0]
@@ -704,6 +820,17 @@ def main():
 
     sub.add_parser("stats", help="Show long-term memory store statistics")
     sub.add_parser("bootstrap", help="Dump core profile and recent episodes")
+    sub.add_parser("gaps", help="List open capability gaps in the self-improvement feedback loop")
+
+    p_gap = sub.add_parser("gap", help="Record a capability gap or tool failure for future self-evolution")
+    p_gap.add_argument("summary")
+    p_gap.add_argument("--category", default="FAILED_TOOL")
+    p_gap.add_argument("--user-request", default="")
+    p_gap.add_argument("--tool", default="")
+    p_gap.add_argument("--detail", default="")
+
+    p_res = sub.add_parser("resolve-gaps", help="Mark open capability gaps as resolved")
+    p_res.add_argument("--note", default="")
 
     args = parser.parse_args()
     store = LunaMemoryStore()
@@ -724,6 +851,18 @@ def main():
             res = {"deleted": changed}
         elif args.cmd == "stats":
             res = store.stats()
+        elif args.cmd == "gaps":
+            res = {"openGaps": store.list_open_gaps(limit=15)}
+        elif args.cmd == "gap":
+            res = store.record_gap(
+                summary=args.summary,
+                category=args.category,
+                user_request=args.user_request,
+                tool_name=args.tool,
+                error_detail=args.detail,
+            )
+        elif args.cmd == "resolve-gaps":
+            res = {"resolved": store.resolve_gaps(resolution_note=args.note)}
         else:
             res = store.bootstrap_bundle()
         print(json.dumps(res, indent=2))

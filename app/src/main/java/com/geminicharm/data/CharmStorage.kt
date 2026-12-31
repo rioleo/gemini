@@ -7,11 +7,14 @@ import com.geminicharm.miniapps.BuiltInMiniApps
 import com.geminicharm.model.AvatarAccessory
 import com.geminicharm.model.AvatarForm
 import com.geminicharm.model.AvatarPalette
+import com.geminicharm.model.CapabilityGapCategory
+import com.geminicharm.model.CapabilityGapStatus
 import com.geminicharm.model.CharmConfig
 import com.geminicharm.model.CharmPersona
 import com.geminicharm.model.CharmTask
 import com.geminicharm.model.CharmVoice
 import com.geminicharm.model.ChatMessage
+import com.geminicharm.model.LunaCapabilityGap
 import com.geminicharm.model.LunaMiniApp
 import com.geminicharm.model.LunaSelfRule
 import com.geminicharm.model.MemoryFact
@@ -341,6 +344,56 @@ class CharmStorage(context: Context) {
             .apply()
     }
 
+    fun loadCapabilityGaps(): List<LunaCapabilityGap> {
+        val raw = prefs.getString(KEY_CAPABILITY_GAPS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val category = runCatching {
+                        CapabilityGapCategory.valueOf(obj.optString("category", CapabilityGapCategory.FAILED_TOOL.name))
+                    }.getOrDefault(CapabilityGapCategory.FAILED_TOOL)
+                    val status = runCatching {
+                        CapabilityGapStatus.valueOf(obj.optString("status", CapabilityGapStatus.OPEN.name))
+                    }.getOrDefault(CapabilityGapStatus.OPEN)
+                    add(
+                        LunaCapabilityGap(
+                            id = obj.optString("id"),
+                            category = category,
+                            userRequest = obj.optString("userRequest"),
+                            summary = obj.optString("summary"),
+                            toolName = obj.optString("toolName"),
+                            errorDetail = obj.optString("errorDetail"),
+                            status = status,
+                            createdAtMs = obj.optLong("createdAtMs"),
+                            resolvedAtMs = obj.optLong("resolvedAtMs", 0L).takeIf { it > 0L }
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCapabilityGaps(gaps: List<LunaCapabilityGap>) {
+        val arr = JSONArray()
+        gaps.take(40).forEach { gap ->
+            arr.put(
+                JSONObject()
+                    .put("id", gap.id)
+                    .put("category", gap.category.name)
+                    .put("userRequest", gap.userRequest)
+                    .put("summary", gap.summary)
+                    .put("toolName", gap.toolName)
+                    .put("errorDetail", gap.errorDetail)
+                    .put("status", gap.status.name)
+                    .put("createdAtMs", gap.createdAtMs)
+                    .put("resolvedAtMs", gap.resolvedAtMs ?: 0L)
+            )
+        }
+        prefs.edit().putString(KEY_CAPABILITY_GAPS, arr.toString()).apply()
+    }
+
     companion object {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_GOOGLE_CLIENT_ID = "google_oauth_client_id"
@@ -373,5 +426,6 @@ class CharmStorage(context: Context) {
         private const val KEY_SELF_RULES = "luna_self_rules"
         private const val KEY_LAST_PROMPTED_APK_MS = "last_prompted_apk_ms"
         private const val KEY_LAST_PROMPTED_APK_SHA256 = "last_prompted_apk_sha256"
+        private const val KEY_CAPABILITY_GAPS = "luna_capability_gaps"
     }
 }

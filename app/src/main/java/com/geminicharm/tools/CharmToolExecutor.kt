@@ -58,7 +58,18 @@ class CharmToolExecutor(
     private val onInvestigateHolistically: (query: String, dateHint: String) -> JSONObject = { _, _ ->
         JSONObject().put("status", "unavailable")
     },
-    private val getMotionState: () -> MotionState
+    private val getMotionState: () -> MotionState,
+    private val onLogCapabilityGap: (
+        category: String,
+        summary: String,
+        userRequest: String,
+        toolName: String,
+        errorDetail: String
+    ) -> JSONObject = { _, _, _, _, _ -> JSONObject().put("status", "logged") },
+    private val onEvolveFromFailures: (focusNote: String) -> JSONObject = {
+        JSONObject().put("status", "unavailable")
+    },
+    private val onToolOutcome: (name: String, args: JSONObject, result: ToolExecutionResult) -> Unit = { _, _, _ -> }
 ) {
 
     fun buildToolDeclarations(includeOrchestratorTrigger: Boolean = true): JSONArray {
@@ -579,6 +590,33 @@ class CharmToolExecutor(
 
         declarations.put(
             JSONObject().apply {
+                put("name", "open_system_settings")
+                put(
+                    "description",
+                    "Reliably open Android OS or app-specific System Settings (e.g. app_battery, app_info, battery, sound, wifi, bluetooth, display, notifications, accessibility, assistant, unknown_sources, location, apps, general). Automatically attaches package URI and falls back cleanly across OEMs."
+                )
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("section", JSONObject().apply {
+                            put("type", "STRING")
+                            put(
+                                "description",
+                                "Settings section to open: app_battery, app_info, battery, sound, wifi, bluetooth, display, notifications, accessibility, assistant, unknown_sources, location, privacy, security, apps, or general."
+                            )
+                        })
+                        put("app_package", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional app name or package (defaults to Gemini Luna itself, com.geminicharm).")
+                        })
+                    })
+                    put("required", JSONArray(listOf("section")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
                 put("name", "send_android_intent")
                 put("description", "General-purpose Android Intent dispatcher to trigger arbitrary OS settings or app activities without custom glue.")
                 put("parameters", JSONObject().apply {
@@ -637,6 +675,69 @@ class CharmToolExecutor(
                         })
                     })
                     put("required", JSONArray(listOf("rule")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "log_capability_gap")
+                put(
+                    "description",
+                    "Self-improvement feedback loop: log a failure, missing tool, incomplete data source, or user correction into Luna's state so Antigravity can fix it in a future APK update."
+                )
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("category", JSONObject().apply {
+                            put("type", "STRING")
+                            put(
+                                "enum",
+                                JSONArray(
+                                    listOf(
+                                        "FAILED_TOOL", "MISSING_TOOL", "INCOMPLETE_DATA",
+                                        "LOGIC_GAP", "USER_CORRECTION"
+                                    )
+                                )
+                            )
+                        })
+                        put("summary", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Concise description of what failed or was missing.")
+                        })
+                        put("user_request", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "What the user originally asked for.")
+                        })
+                        put("tool_name", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional tool name that failed or was missing.")
+                        })
+                        put("error_detail", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Exact error detail or limitation encountered.")
+                        })
+                    })
+                    put("required", JSONArray(listOf("category", "summary")))
+                })
+            }
+        )
+
+        declarations.put(
+            JSONObject().apply {
+                put("name", "evolve_from_failures")
+                put(
+                    "description",
+                    "Self-improvement execution: package Luna's logged capability gaps and failures as an Antigravity self-upgrade task to patch the code, rebuild the APK, and push an instant update back to this device."
+                )
+                put("parameters", JSONObject().apply {
+                    put("type", "OBJECT")
+                    put("properties", JSONObject().apply {
+                        put("focus_note", JSONObject().apply {
+                            put("type", "STRING")
+                            put("description", "Optional extra guidance or priority from the user.")
+                        })
+                    })
                 })
             }
         )
@@ -836,7 +937,7 @@ class CharmToolExecutor(
                 )
             }
         }
-        return when (name) {
+        val result = when (name) {
             "set_avatar_mood" -> {
                 val moodStr = args.optString("mood", "happy").lowercase(Locale.US)
                 val mood = when (moodStr) {
@@ -976,6 +1077,7 @@ class CharmToolExecutor(
                         .put("battery_percent", motion.batteryPercent)
                         .put("is_charging", motion.isCharging)
                         .put("is_upside_down", motion.isUpsideDown)
+                        .put("battery_unrestricted", actionEngine.isIgnoringBatteryOptimizations())
                 )
             }
 
@@ -1244,6 +1346,16 @@ class CharmToolExecutor(
                 }
             }
 
+            "open_system_settings" -> {
+                val section = args.optString("section", "general")
+                val appPkg = args.optString("app_package")
+                val res = actionEngine.openSystemSettings(section, appPkg)
+                val badge = if (res.optString("status").startsWith("opened")) {
+                    "Opened ${res.optString("section")} settings"
+                } else null
+                ToolExecutionResult(res, badgeSummary = badge)
+            }
+
             "send_android_intent" -> {
                 val action = args.optString("action")
                 val uri = args.optString("data_uri")
@@ -1275,6 +1387,30 @@ class CharmToolExecutor(
                 ToolExecutionResult(
                     JSONObject().put("status", if (saved) "saved" else "blocked").put("rule", rule),
                     badgeSummary = if (saved) "Self-rule saved" else null
+                )
+            }
+
+            "log_capability_gap" -> {
+                val res = onLogCapabilityGap(
+                    args.optString("category", "FAILED_TOOL"),
+                    args.optString("summary"),
+                    args.optString("user_request"),
+                    args.optString("tool_name"),
+                    args.optString("error_detail")
+                )
+                ToolExecutionResult(
+                    res,
+                    badgeSummary = if (res.optString("status") == "logged") "Logged capability gap" else null
+                )
+            }
+
+            "evolve_from_failures" -> {
+                val res = onEvolveFromFailures(args.optString("focus_note"))
+                ToolExecutionResult(
+                    res,
+                    badgeSummary = if (res.optString("status") == "delegated_to_antigravity") {
+                        "Self-evolution started"
+                    } else null
                 )
             }
 
@@ -1350,5 +1486,7 @@ class CharmToolExecutor(
                 JSONObject().put("status", "unknown_tool").put("name", name)
             )
         }
+        onToolOutcome(name, args, result)
+        return result
     }
 }

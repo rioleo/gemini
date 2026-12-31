@@ -127,6 +127,32 @@ data class LunaSelfRule(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+enum class CapabilityGapCategory(val label: String) {
+    FAILED_TOOL("Failed Tool"),
+    MISSING_TOOL("Missing Tool"),
+    INCOMPLETE_DATA("Incomplete Data"),
+    LOGIC_GAP("Logic Gap"),
+    USER_CORRECTION("User Feedback")
+}
+
+enum class CapabilityGapStatus {
+    OPEN,
+    EVOLVING,
+    RESOLVED
+}
+
+data class LunaCapabilityGap(
+    val id: String = UUID.randomUUID().toString(),
+    val category: CapabilityGapCategory = CapabilityGapCategory.FAILED_TOOL,
+    val userRequest: String = "",
+    val summary: String,
+    val toolName: String = "",
+    val errorDetail: String = "",
+    val status: CapabilityGapStatus = CapabilityGapStatus.OPEN,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val resolvedAtMs: Long? = null
+)
+
 data class CharmPersona(
     val name: String = "Luna",
     val form: AvatarForm = AvatarForm.STARLIGHT_ORB,

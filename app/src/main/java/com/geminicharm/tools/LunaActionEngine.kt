@@ -1,26 +1,81 @@
 package com.geminicharm.tools
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.KeyEvent
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.Locale
 
+data class SettingsResolutionPlan(
+    val canonicalSection: String,
+    val actions: List<String>,
+    val perAppActions: Set<String> = emptySet()
+)
+
 /**
  * Executes real autonomous on-device Android actions for Gemini Luna:
- * launching installed apps, Google Maps navigation, LED flashlight torch,
- * media playback & volume controls, phone dial/SMS/email drafting, URLs, and clipboard.
+ * launching installed apps, opening OS/app system settings reliably with fallback chains,
+ * Google Maps navigation, LED flashlight torch, media playback & volume controls,
+ * phone dial/SMS/email drafting, URLs, and clipboard.
  */
 class LunaActionEngine(private val context: Context) {
+
+    @Volatile
+    private var foregroundActivityRef: WeakReference<Activity>? = null
+
+    fun attachForegroundActivity(activity: Activity?) {
+        foregroundActivityRef = activity?.let { WeakReference(it) }
+    }
+
+    private fun startActivityReliably(intent: Intent): Boolean {
+        val act = foregroundActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        if (act != null) {
+            val launchedFromActivity = runCatching {
+                act.startActivity(Intent(intent))
+                true
+            }.getOrDefault(false)
+            if (launchedFromActivity) return true
+        }
+        return runCatching {
+            val appIntent = Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(appIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun resolvePackageNameOrNull(rawAppOrPkg: String): String? {
+        val clean = rawAppOrPkg.trim()
+        if (clean.isBlank()) return null
+        if (clean == context.packageName) return clean
+        val pm = context.packageManager
+        if (clean.contains('.') && !clean.contains(' ') && pm.getLaunchIntentForPackage(clean) != null) {
+            return clean
+        }
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = pm.queryIntentActivities(main, 0)
+        val lower = clean.lowercase(Locale.US)
+        val best = resolved.firstOrNull { it.loadLabel(pm).toString().equals(clean, ignoreCase = true) }
+            ?: resolved.firstOrNull { it.loadLabel(pm).toString().lowercase(Locale.US).contains(lower) }
+            ?: resolved.firstOrNull { it.activityInfo.packageName.lowercase(Locale.US).contains(lower) }
+        return best?.activityInfo?.packageName
+    }
+
+    fun isIgnoringBatteryOptimizations(targetPackage: String = context.packageName): Boolean {
+        val pm = context.getSystemService(PowerManager::class.java) ?: return false
+        return runCatching { pm.isIgnoringBatteryOptimizations(targetPackage) }.getOrDefault(false)
+    }
 
     fun listInstalledApps(query: String = ""): JSONObject {
         val pm = context.packageManager
@@ -47,9 +102,9 @@ class LunaActionEngine(private val context: Context) {
 
         // 1. Direct package match
         pm.getLaunchIntentForPackage(q)?.let { intent ->
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return JSONObject().put("status", "launched").put("package", q)
+            if (startActivityReliably(intent)) {
+                return JSONObject().put("status", "launched").put("package", q)
+            }
         }
 
         // 2. Fuzzy match by launcher label
@@ -63,13 +118,18 @@ class LunaActionEngine(private val context: Context) {
         if (best != null) {
             val pkg = best.activityInfo.packageName
             val launch = pm.getLaunchIntentForPackage(pkg)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launch)
+            if (launch != null && startActivityReliably(launch)) {
                 return JSONObject()
                     .put("status", "launched")
                     .put("app", best.loadLabel(pm).toString())
                     .put("package", pkg)
+            }
+        }
+
+        if (lower.contains("setting")) {
+            val settingsRes = openSystemSettings(section = lower)
+            if (settingsRes.optString("status").startsWith("opened")) {
+                return settingsRes
             }
         }
 
@@ -228,8 +288,74 @@ class LunaActionEngine(private val context: Context) {
     }
 
     /**
+     * Reliably opens Android OS or app-specific system settings with automatic package-URI wiring,
+     * foreground-Activity launch preference, and multi-step OEM fallback chains.
+     */
+    fun openSystemSettings(section: String = "general", appPackage: String = ""): JSONObject {
+        val requested = section.trim().ifBlank { "general" }
+        val targetPkg = resolvePackageNameOrNull(appPackage) ?: context.packageName
+        val plan = resolveSettingsPlan(requested)
+        val isTargetUnrestricted = isIgnoringBatteryOptimizations(targetPkg)
+
+        val orderedActions = if (plan.canonicalSection == "app_battery") {
+            if (targetPkg == context.packageName && !isTargetUnrestricted) {
+                plan.actions
+            } else {
+                // Already unrestricted or inspecting another app: open App Info / Battery Optimization list
+                plan.actions.filterNot { it == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS }
+            }
+        } else {
+            plan.actions
+        }
+
+        val pm = context.packageManager
+        for (action in orderedActions) {
+            val intent = buildSettingsIntent(action, targetPkg, plan.perAppActions)
+            if (intent.resolveActivity(pm) != null && startActivityReliably(intent)) {
+                return JSONObject()
+                    .put("status", "opened")
+                    .put("section", plan.canonicalSection)
+                    .put("resolved_action", action)
+                    .put("target_package", targetPkg)
+                    .put("battery_unrestricted", isTargetUnrestricted)
+            }
+        }
+
+        // Last-resort direct launch of Settings root or launcher Settings app
+        val rootIntent = Intent(Settings.ACTION_SETTINGS)
+        if (startActivityReliably(rootIntent)) {
+            return JSONObject()
+                .put("status", "opened_fallback")
+                .put("section", plan.canonicalSection)
+                .put("resolved_action", Settings.ACTION_SETTINGS)
+                .put("target_package", targetPkg)
+                .put("battery_unrestricted", isTargetUnrestricted)
+        }
+
+        return JSONObject()
+            .put("status", "failed")
+            .put("section", plan.canonicalSection)
+            .put("message", "Could not resolve or launch Android Settings for '$requested'.")
+    }
+
+    private fun buildSettingsIntent(
+        action: String,
+        targetPackage: String,
+        perAppActions: Set<String>
+    ): Intent {
+        return Intent(action).apply {
+            if (action == Settings.ACTION_APP_NOTIFICATION_SETTINGS) {
+                putExtra(Settings.EXTRA_APP_PACKAGE, targetPackage)
+            } else if (action in perAppActions || action in URI_PACKAGE_SETTINGS_ACTIONS) {
+                data = Uri.fromParts("package", targetPackage, null)
+            }
+        }
+    }
+
+    /**
      * General-purpose Android Intent launcher for autonomous orchestration without custom glue.
-     * Blocks destructive system intents (wipe, uninstall, factory reset).
+     * Blocks destructive system intents (wipe, uninstall, factory reset) and repairs common
+     * `android.settings.*` mistakes (missing package URI or mis-targeted `setPackage`).
      */
     fun sendAndroidIntent(action: String, dataUri: String = "", packageName: String = ""): JSONObject {
         val cleanAction = action.trim()
@@ -241,16 +367,212 @@ class LunaActionEngine(private val context: Context) {
         if (blocked.any { lower.contains(it) }) {
             return JSONObject().put("status", "blocked").put("message", "Destructive system intent blocked by Safety Shield.")
         }
-        return runCatching {
-            val intent = Intent(cleanAction).apply {
-                if (dataUri.isNotBlank()) data = Uri.parse(dataUri.trim())
-                if (packageName.isNotBlank()) setPackage(packageName.trim())
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        val cleanPkg = packageName.trim()
+        val cleanUri = dataUri.trim()
+        val isSettingsAction = cleanAction.startsWith("android.settings.") ||
+            cleanAction == Intent.ACTION_POWER_USAGE_SUMMARY
+        val isSettingsHostPkg = cleanPkg.contains("settings", ignoreCase = true)
+
+        val effectiveTargetPkg = when {
+            cleanUri.startsWith("package:") -> cleanUri.removePrefix("package:").trim()
+            cleanPkg.isNotBlank() && !isSettingsHostPkg -> resolvePackageNameOrNull(cleanPkg) ?: cleanPkg
+            else -> context.packageName
+        }
+
+        val intent = Intent(cleanAction).apply {
+            when {
+                cleanUri.isNotBlank() -> data = Uri.parse(cleanUri)
+                cleanAction == Settings.ACTION_APP_NOTIFICATION_SETTINGS ->
+                    putExtra(Settings.EXTRA_APP_PACKAGE, effectiveTargetPkg)
+                cleanAction in URI_PACKAGE_SETTINGS_ACTIONS ->
+                    data = Uri.fromParts("package", effectiveTargetPkg, null)
             }
-            context.startActivity(intent)
-            JSONObject().put("status", "sent").put("action", cleanAction)
-        }.getOrElse { err ->
-            JSONObject().put("status", "failed").put("message", err.message?.take(100) ?: "Intent failed")
+            // Never setPackage(targetApp) on an OS settings intent — that prevents Android Settings from resolving it
+            if (cleanPkg.isNotBlank() && (!isSettingsAction || isSettingsHostPkg)) {
+                setPackage(cleanPkg)
+            }
+        }
+
+        if (intent.resolveActivity(context.packageManager) != null && startActivityReliably(intent)) {
+            return JSONObject()
+                .put("status", "sent")
+                .put("action", cleanAction)
+                .apply {
+                    if (isSettingsAction) put("target_package", effectiveTargetPkg)
+                }
+        }
+
+        // If a settings-like action failed to resolve, automatically route through openSystemSettings fallbacks
+        if (isSettingsAction || lower.contains("setting") || lower.contains("battery") || lower.contains("power")) {
+            val fallback = openSystemSettings(section = cleanAction, appPackage = effectiveTargetPkg)
+            if (fallback.optString("status").startsWith("opened")) {
+                return fallback
+            }
+        }
+
+        return JSONObject()
+            .put("status", "failed")
+            .put("action", cleanAction)
+            .put("message", "No Android Activity resolved for '$cleanAction'.")
+    }
+
+    companion object {
+        private val URI_PACKAGE_SETTINGS_ACTIONS = setOf(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+        )
+
+        fun resolveSettingsPlan(rawSection: String): SettingsResolutionPlan {
+            val s = rawSection.trim().lowercase(Locale.US)
+                .removePrefix("android.settings.")
+                .replace('-', '_')
+                .replace(' ', '_')
+
+            return when {
+                s.contains("app_battery") || s.contains("battery_opt") || s.contains("ignore_battery") ||
+                    s.contains("unrestricted") || s.contains("power_saving") || s.contains("background_restriction") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "app_battery",
+                        actions = listOf(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                            Intent.ACTION_POWER_USAGE_SUMMARY,
+                            Settings.ACTION_SETTINGS
+                        ),
+                        perAppActions = setOf(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                        )
+                    )
+
+                s.contains("app_info") || s.contains("app_detail") || s.contains("app_setting") ||
+                    s.contains("application_detail") || s.contains("permission") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "app_info",
+                        actions = listOf(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        ),
+                        perAppActions = setOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    )
+
+                s.contains("battery") || s.contains("power") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "battery",
+                        actions = listOf(
+                            Intent.ACTION_POWER_USAGE_SUMMARY,
+                            Settings.ACTION_BATTERY_SAVER_SETTINGS,
+                            Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        ),
+                        perAppActions = setOf(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    )
+
+                s.contains("sound") || s.contains("audio") || s.contains("volume") || s.contains("media") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "sound",
+                        actions = listOf(Settings.ACTION_SOUND_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("wifi") || s.contains("wi_fi") || s.contains("network") || s.contains("internet") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "wifi",
+                        actions = listOf(
+                            Settings.ACTION_WIFI_SETTINGS,
+                            Settings.ACTION_WIRELESS_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        )
+                    )
+
+                s.contains("bluetooth") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "bluetooth",
+                        actions = listOf(Settings.ACTION_BLUETOOTH_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("display") || s.contains("screen") || s.contains("brightness") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "display",
+                        actions = listOf(Settings.ACTION_DISPLAY_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("notif") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "notifications",
+                        actions = listOf(
+                            Settings.ACTION_APP_NOTIFICATION_SETTINGS,
+                            Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        ),
+                        perAppActions = setOf(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    )
+
+                s.contains("accessib") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "accessibility",
+                        actions = listOf(Settings.ACTION_ACCESSIBILITY_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("assist") || s.contains("voice_input") || s.contains("side_key") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "assistant",
+                        actions = listOf(Settings.ACTION_VOICE_INPUT_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("unknown_source") || s.contains("unknown_app") ||
+                    s.contains("manage_unknown") || s.contains("install_unknown") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "unknown_sources",
+                        actions = listOf(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        ),
+                        perAppActions = setOf(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                        )
+                    )
+
+                s.contains("locat") || s.contains("gps") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "location",
+                        actions = listOf(Settings.ACTION_LOCATION_SOURCE_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("privac") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "privacy",
+                        actions = listOf(Settings.ACTION_PRIVACY_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("secur") || s.contains("biometric") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "security",
+                        actions = listOf(Settings.ACTION_SECURITY_SETTINGS, Settings.ACTION_SETTINGS)
+                    )
+
+                s.contains("apps") || s.contains("application") ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "apps",
+                        actions = listOf(
+                            Settings.ACTION_APPLICATION_SETTINGS,
+                            Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS,
+                            Settings.ACTION_SETTINGS
+                        )
+                    )
+
+                else ->
+                    SettingsResolutionPlan(
+                        canonicalSection = "general",
+                        actions = listOf(Settings.ACTION_SETTINGS)
+                    )
+            }
         }
     }
 }

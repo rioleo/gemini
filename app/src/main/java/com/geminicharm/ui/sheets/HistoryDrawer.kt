@@ -56,8 +56,10 @@ import androidx.compose.ui.unit.sp
 import com.geminicharm.model.AgentRun
 import com.geminicharm.model.AgentRunStatus
 import com.geminicharm.model.AvatarPalette
+import com.geminicharm.model.CapabilityGapStatus
 import com.geminicharm.model.CharmTask
 import com.geminicharm.model.ChatMessage
+import com.geminicharm.model.LunaCapabilityGap
 import com.geminicharm.model.LunaSelfRule
 import com.geminicharm.model.MemoryFact
 
@@ -77,6 +79,7 @@ fun HistoryDrawer(
     memories: List<MemoryFact>,
     agentRuns: List<AgentRun>,
     selfRules: List<LunaSelfRule>,
+    capabilityGaps: List<LunaCapabilityGap> = emptyList(),
     isSendingText: Boolean,
     onSendText: (String) -> Unit,
     onAddTask: (String) -> Unit,
@@ -86,6 +89,8 @@ fun HistoryDrawer(
     onDelegateGoal: (String) -> Unit,
     onCancelAgentRun: (String) -> Unit,
     onDeleteSelfRule: (String) -> Unit,
+    onEvolveFromFailures: () -> Unit = {},
+    onDeleteCapabilityGap: (String) -> Unit = {},
     onClearHistory: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -477,6 +482,66 @@ fun HistoryDrawer(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val openGaps = capabilityGaps.filter { it.status != CapabilityGapStatus.RESOLVED }
+                        if (openGaps.isNotEmpty()) {
+                            item {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0xFF171324))
+                                        .border(1.dp, Color(0xFFFFB84D).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Self-Improvement Queue (${openGaps.size})",
+                                            color = Color(0xFFFFCA6A),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        OutlinedButton(onClick = onEvolveFromFailures) {
+                                            Text("Evolve & Fix", fontSize = 11.sp)
+                                        }
+                                    }
+                                    openGaps.take(5).forEach { gap ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "[${gap.category.label}] ${gap.summary}",
+                                                    color = Color.White,
+                                                    fontSize = 12.sp
+                                                )
+                                                if (gap.errorDetail.isNotBlank()) {
+                                                    Text(
+                                                        text = gap.errorDetail,
+                                                        color = Color(0xFF939DB8),
+                                                        fontSize = 11.sp
+                                                    )
+                                                }
+                                            }
+                                            IconButton(onClick = { onDeleteCapabilityGap(gap.id) }) {
+                                                Icon(
+                                                    Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Dismiss gap",
+                                                    tint = Color(0xFF7B85A3),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         items(agentRuns, key = { it.id }) { run ->
                             val statusColor = when (run.status) {
                                 AgentRunStatus.RUNNING -> Color(0xFFFFCA3A)

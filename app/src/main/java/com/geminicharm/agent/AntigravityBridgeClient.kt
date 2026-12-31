@@ -648,6 +648,65 @@ class AntigravityBridgeClient(private val context: Context) {
         }
     }
 
+    suspend fun logCapabilityGap(
+        baseUrl: String,
+        token: String,
+        category: String,
+        summary: String,
+        userRequest: String,
+        toolName: String,
+        errorDetail: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isBlank() || summary.isBlank()) return@runCatching
+            val body = JSONObject()
+                .put("category", category)
+                .put("summary", summary)
+                .put("userRequest", userRequest)
+                .put("toolName", toolName)
+                .put("errorDetail", errorDetail)
+            for (base in candidateBaseUrls(baseUrl)) {
+                val ok = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/feedback/log")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (ok) {
+                    markWorkingBaseUrl(base)
+                    return@runCatching
+                }
+            }
+        }
+    }
+
+    suspend fun resolveCapabilityGaps(
+        baseUrl: String,
+        token: String,
+        note: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isBlank()) return@runCatching
+            val body = JSONObject().put("note", note)
+            for (base in candidateBaseUrls(baseUrl)) {
+                val ok = runCatching {
+                    val req = Request.Builder()
+                        .url("$base/feedback/resolve")
+                        .header("Authorization", "Bearer ${token.trim()}")
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    healthHttp.newCall(req).execute().use { it.isSuccessful }
+                }.getOrDefault(false)
+                if (ok) {
+                    markWorkingBaseUrl(base)
+                    return@runCatching
+                }
+            }
+        }
+    }
+
     fun getInstalledAppLastUpdateTimeMs(): Long = runCatching {
         val pm = context.packageManager
         val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
