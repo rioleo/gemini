@@ -59,6 +59,7 @@ ensure_userspace_daemon() {
     [ -x "/opt/homebrew/opt/tailscale/bin/tailscaled" ] && daemon_bin="/opt/homebrew/opt/tailscale/bin/tailscaled"
     nohup "${daemon_bin}" \
       --tun=userspace-networking \
+      --socks5-server=127.0.0.1:1055 \
       --statedir="${TS_DIR}" \
       --state="${TS_STATE}" \
       --socket="${TS_SOCK}" \
@@ -88,13 +89,36 @@ run_ts serve --bg "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || run_ts serve --b
 TS_URL="https://${DNS_NAME}"
 echo "[Tailscale] Private HTTPS endpoint active: ${TS_URL} -> http://127.0.0.1:${PORT}"
 
-# Auto-provision URL + Bearer token straight into Gemini Luna if a device is attached over USB
+# Auto-provision URL + Bearer token straight into Gemini Luna if a device is attached over USB,
+# and arm zero-tap Wireless ADB (tcpip 5555 + verifier_verify_adb_installs=0) for silent self-updates.
 ADB_BIN="$(find_adb)"
-if [ -n "$ADB_BIN" ] && "$ADB_BIN" devices 2>/dev/null | grep -q $'\tdevice$'; then
-  "$ADB_BIN" reverse "tcp:${PORT}" "tcp:${PORT}" >/dev/null 2>&1 || true
+USB_SERIAL=""
+if [ -n "$ADB_BIN" ]; then
+  USB_SERIAL="$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')"
+fi
+if [ -n "$ADB_BIN" ] && [ -n "$USB_SERIAL" ]; then
+  "$ADB_BIN" -s "$USB_SERIAL" reverse "tcp:${PORT}" "tcp:${PORT}" >/dev/null 2>&1 || true
+  "$ADB_BIN" -s "$USB_SERIAL" shell settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true
+  WLAN_IP="$("$ADB_BIN" -s "$USB_SERIAL" shell "ip -f inet addr show wlan0 | awk '/inet /{print \$2}' | cut -d/ -f1" 2>/dev/null | tr -d '\r\n' || true)"
+  ANDROID_TS_IP="$(python3 -c 'import sys,json; d=json.loads(sys.argv[1]); peers=(d.get("Peer") or {}).values(); ips=[ip for p in peers if str(p.get("OS","")).lower()=="android" for ip in (p.get("TailscaleIPs") or []) if ":" not in str(ip)]; print(ips[0] if ips else "")' "$STATUS_JSON" 2>/dev/null || echo "")"
+  "$ADB_BIN" -s "$USB_SERIAL" tcpip 5555 >/dev/null 2>&1 || true
+  if [ -n "$WLAN_IP" ]; then
+    sleep 1
+    "$ADB_BIN" connect "${WLAN_IP}:5555" >/dev/null 2>&1 || true
+  fi
+  python3 - "$WLAN_IP" "$ANDROID_TS_IP" "$USB_SERIAL" <<'PY'
+import json, os, sys
+from pathlib import Path
+p = Path.home() / ".gemini" / "luna_adb_targets.json"
+p.parent.mkdir(parents=True, exist_ok=True)
+data = {"wlan_ip": sys.argv[1], "tailscale_ip": sys.argv[2], "last_usb_serial": sys.argv[3]}
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.chmod(p, 0o600)
+PY
+  echo "[ADB] Armed silent Wireless ADB (LAN=${WLAN_IP:-none}:5555, Tailscale=${ANDROID_TS_IP:-none}:5555)."
   if [ -f "$TOKEN_FILE" ]; then
     TOKEN="$(cat "$TOKEN_FILE")"
-    "$ADB_BIN" shell am start -n com.geminicharm/.CharmActivity \
+    "$ADB_BIN" -s "$USB_SERIAL" shell am start -n com.geminicharm/.CharmActivity \
       --es bridge_url "${TS_URL}" \
       --es bridge_token "${TOKEN}" >/dev/null 2>&1 || true
     echo "[Tailscale] Auto-provisioned ${TS_URL} into Gemini Luna over USB."

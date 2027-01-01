@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from luna_adb_updater import SilentAdbAutoInstaller
 from luna_memory_store import LunaMemoryStore
 
 CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
@@ -472,7 +473,7 @@ def build_prompt_for_antigravity(
             + media_block
             + ltm_block
             + context_block
-            + "Steps: 1) Edit project in repo, 2) verify `./gradlew assembleDebug` (JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home), "
+            + "Steps: 1) Edit project in repo, 2) verify `./gradlew assembleDebug` (JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home) — the Host Bridge automatically installs the new APK onto the phone silently via Wireless ADB (or pushes SSE OTA fallback), "
             + "3) commit cleanly to git, 4) reply in 1-2 crisp spoken sentences (plain prose, no markdown)."
         )
 
@@ -509,8 +510,9 @@ class ApkUpdateBroadcaster:
     `apk_update` SSE event to all connected Gemini Luna clients.
     """
 
-    def __init__(self, get_metadata_fn):
+    def __init__(self, get_metadata_fn, adb_installer=None):
         self._get_metadata = get_metadata_fn
+        self._adb_installer = adb_installer
         self._lock = threading.Lock()
         self._subscribers: set = set()
         self._last_stat_key = None
@@ -579,6 +581,20 @@ class ApkUpdateBroadcaster:
                 "apk_size": apk_size,
                 "apk_sha256": apk_sha256,
             }
+            # Try zero-tap, zero-Play-Protect silent ADB install first (USB -> Wi-Fi -> Tailscale tunnel)
+            if self._adb_installer is not None:
+                ok, transport, detail = self._adb_installer.install_apk_silently(APK_PATH)
+                if ok:
+                    sys.stderr.write(
+                        f"[LunaBridge] Silently installed APK via {transport} (sha256={apk_sha256[:12]}...) — no Play Protect prompt!\n"
+                    )
+                    payload["installed_via_adb"] = True
+                    payload["transport"] = transport
+                    self.broadcast("apk_installed", payload)
+                    continue
+                sys.stderr.write(
+                    f"[LunaBridge] Silent ADB install unavailable ({detail}); falling back to SSE OTA push.\n"
+                )
             sys.stderr.write(
                 f"[LunaBridge] Pushing apk_update SSE event (sha256={apk_sha256[:12]}..., size={apk_size})\n"
             )
@@ -596,6 +612,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     ingested_tasks: set = set()
     _apk_hash_cache: dict = {}
     apk_broadcaster = None
+    adb_installer = None
     memory_store = None
 
     @classmethod
@@ -665,6 +682,9 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                     "apk_updated_ms": apk_updated_ms,
                     "apk_size": apk_size,
                     "apk_sha256": apk_sha256,
+                    "adb_silent_install_ready": bool(
+                        self.adb_installer is not None and self.adb_installer.is_ready()
+                    ),
                 },
             )
             return
@@ -819,6 +839,9 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                     "apk_updated_ms": apk_updated_ms,
                     "apk_size": apk_size,
                     "apk_sha256": apk_sha256,
+                    "adb_silent_install_ready": bool(
+                        self.adb_installer is not None and self.adb_installer.is_ready()
+                    ),
                 },
             )
             while True:
@@ -1068,7 +1091,10 @@ def main():
     token = load_or_create_token()
     LunaBridgeHandler.token = token
     LunaBridgeHandler.default_model = args.model
-    broadcaster = ApkUpdateBroadcaster(LunaBridgeHandler._get_apk_metadata)
+    adb_installer = SilentAdbAutoInstaller()
+    adb_installer.start()
+    LunaBridgeHandler.adb_installer = adb_installer
+    broadcaster = ApkUpdateBroadcaster(LunaBridgeHandler._get_apk_metadata, adb_installer=adb_installer)
     broadcaster.start()
     LunaBridgeHandler.apk_broadcaster = broadcaster
     mem_store = LunaMemoryStore()
