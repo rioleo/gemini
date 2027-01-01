@@ -39,6 +39,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -174,6 +175,7 @@ private fun TranscriptChannelRow(
                     text = label,
                     color = if (isActive || isPulsing) accentColor else Color(0xFFD0DAF2),
                     fontSize = 16.sp,
+                    fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.6.sp
                 )
@@ -201,6 +203,7 @@ private fun TranscriptChannelRow(
                 color = if (hasText) Color.White else Color(0xFFB8C4E0),
                 fontSize = 21.sp,
                 lineHeight = 29.sp,
+                fontFamily = FontFamily.Monospace,
                 fontWeight = if (hasText) FontWeight.Normal else FontWeight.Medium,
                 fontStyle = if (hasText) FontStyle.Normal else FontStyle.Italic
             )
