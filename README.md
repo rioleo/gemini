@@ -68,8 +68,8 @@ flowchart LR
 You'll need **JDK 17** and the **Android SDK** on your computer.
 
 ```bash
-git clone https://github.com/rioleo/gemini-luna.git
-cd gemini-luna
+git clone https://github.com/rioleo/gemini.git
+cd gemini
 
 # Point Gradle to your Android SDK
 echo "sdk.dir=$HOME/Library/Android/sdk" > local.properties

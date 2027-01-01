@@ -26,4 +26,4 @@ Do **not** expose `bridge/luna_antigravity_bridge.py` directly to the public int
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Gemini Luna, please open a private security advisory on GitHub (`https://github.com/rioleo/gemini-luna/security/advisories/new`) or contact the maintainer rather than posting exploit details in a public issue.
+If you discover a security vulnerability in Gemini Luna, please open a private security advisory on GitHub (`https://github.com/rioleo/gemini/security/advisories/new`) or contact the maintainer rather than posting exploit details in a public issue.
