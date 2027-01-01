@@ -174,10 +174,10 @@ private fun TranscriptChannelRow(
                 Text(
                     text = label,
                     color = if (isActive || isPulsing) accentColor else Color(0xFFD0DAF2),
-                    fontSize = 16.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Serif,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.6.sp
+                    letterSpacing = 1.3.sp
                 )
             }
 
@@ -195,15 +195,15 @@ private fun TranscriptChannelRow(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 29.dp, max = maxTextHeightDp.dp)
+                .heightIn(min = 23.dp, max = maxTextHeightDp.dp)
                 .verticalScroll(scrollState)
         ) {
             Text(
                 text = if (hasText) transcript else placeholder,
                 color = if (hasText) Color.White else Color(0xFFB8C4E0),
-                fontSize = 21.sp,
-                lineHeight = 29.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 17.sp,
+                lineHeight = 23.sp,
+                fontFamily = FontFamily.Serif,
                 fontWeight = if (hasText) FontWeight.Normal else FontWeight.Medium,
                 fontStyle = if (hasText) FontStyle.Normal else FontStyle.Italic
             )
