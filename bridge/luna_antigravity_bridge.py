@@ -99,6 +99,24 @@ def call_conversation_service(method: str, payload: dict) -> dict:
         raise RuntimeError(f"Antigravity ConversationService HTTP {e.code}: {body}")
 
 
+def archive_conversation(conversation_id: str) -> bool:
+    """Marks a completed Luna delegation conversation as archived in Antigravity so the sidebar stays clean."""
+    if not CONV_ID_RE.fullmatch(conversation_id):
+        return False
+    try:
+        call_conversation_service(
+            "UpdateConversation",
+            {
+                "conversationId": conversation_id,
+                "annotations": {"archived": True},
+            },
+        )
+        return True
+    except Exception as exc:
+        sys.stderr.write(f"[LunaBridge] Could not archive {conversation_id}: {exc}\n")
+        return False
+
+
 def _safe_conv_dir(conversation_id: str):
     """Validates conversation ID format and prevents path traversal outside BRAIN_DIR."""
     if not CONV_ID_RE.fullmatch(conversation_id):
@@ -610,6 +628,8 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     task_user_text_by_task: dict = {}
     task_self_modify_by_task: dict = {}
     ingested_tasks: set = set()
+    archived_tasks: set = set()
+    auto_archive_on_complete: bool = True
     _apk_hash_cache: dict = {}
     apk_broadcaster = None
     adb_installer = None
@@ -804,6 +824,14 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                                 "apkSha256": apk_sha256,
                             },
                         )
+                        if is_done and self.auto_archive_on_complete and conv_id not in self.archived_tasks:
+                            self.archived_tasks.add(conv_id)
+                            threading.Thread(
+                                target=archive_conversation,
+                                args=(conv_id,),
+                                name=f"archive-{conv_id[:8]}",
+                                daemon=True,
+                            ).start()
                         return
                     time.sleep(0.35)
             except Exception as exc:
@@ -1086,11 +1114,13 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="Port (default 8787)")
     parser.add_argument("--model", default="flash", help="Default Antigravity model alias (flash, pro)")
+    parser.add_argument("--no-auto-archive", action="store_true", help="Keep completed Luna conversations unarchived in sidebar")
     args = parser.parse_args()
 
     token = load_or_create_token()
     LunaBridgeHandler.token = token
     LunaBridgeHandler.default_model = args.model
+    LunaBridgeHandler.auto_archive_on_complete = not args.no_auto_archive
     adb_installer = SilentAdbAutoInstaller()
     adb_installer.start()
     LunaBridgeHandler.adb_installer = adb_installer
