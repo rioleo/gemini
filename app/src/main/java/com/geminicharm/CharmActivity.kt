@@ -441,6 +441,17 @@ class CharmActivity : AppCompatActivity() {
                             )
                         }
 
+                        // Explicit 1-tap owner confirmation before Antigravity modifies code & rebuilds Luna
+                        val pendingSelfMod = state.pendingSelfModifyRequest
+                        if (pendingSelfMod != null && !state.isLockedByBiometric) {
+                            SelfUpgradeConfirmationCard(
+                                goal = pendingSelfMod.goal,
+                                accent = state.persona.palette.primary,
+                                onApprove = { viewModel.approvePendingSelfModify() },
+                                onCancel = { viewModel.dismissPendingSelfModify() }
+                            )
+                        }
+
                         // Optional Biometric Fingerprint Owner Lock (like Charm's side fingerprint button)
                         if (state.isLockedByBiometric) {
                             BiometricLockOverlay(
@@ -513,8 +524,9 @@ class CharmActivity : AppCompatActivity() {
             return
         }
 
-        // Only allow ADB/debug provisioning in debug builds so third-party apps cannot overwrite keys
-        if (BuildConfig.DEBUG) {
+        // Only allow ADB/debug provisioning when explicitly opted in at build time
+        // (`-PallowDebugIntentProvisioning=true`) so third-party apps on debug builds cannot hijack URLs/keys.
+        if (BuildConfig.DEBUG && BuildConfig.ALLOW_DEBUG_INTENT_PROVISIONING) {
             val key = intent?.getStringExtra("gemini_api_key")
             if (!key.isNullOrBlank()) {
                 viewModel.applyApiKeyFromDebugIntent(key)
@@ -543,39 +555,55 @@ class CharmActivity : AppCompatActivity() {
         }
     }
 
-    private fun triggerPttStartWithPermission() {
+    private fun requireUnlockedDevice(onUnlocked: () -> Unit) {
         if (viewModel.uiState.value.isLockedByBiometric) {
             promptBiometricUnlock()
             return
         }
-        val hasMic = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
-            viewModel.onPttPressStart()
-        } else {
-            permissionLauncher.launch(
-                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        val km = getSystemService(KeyguardManager::class.java)
+        if (km != null && km.isKeyguardLocked) {
+            km.requestDismissKeyguard(
+                this,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        onUnlocked()
+                    }
+                }
             )
+            return
+        }
+        onUnlocked()
+    }
+
+    private fun triggerPttStartWithPermission() {
+        requireUnlockedDevice {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                viewModel.onPttPressStart()
+            } else {
+                permissionLauncher.launch(
+                    arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                )
+            }
         }
     }
 
     private fun triggerVisionWithPermission() {
-        if (viewModel.uiState.value.isLockedByBiometric) {
-            promptBiometricUnlock()
-            return
-        }
-        val hasCam = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasCam) {
-            viewModel.toggleCameraVision()
-        } else {
-            permissionLauncher.launch(
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-            )
+        requireUnlockedDevice {
+            val hasCam = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasCam) {
+                viewModel.toggleCameraVision()
+            } else {
+                permissionLauncher.launch(
+                    arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+                )
+            }
         }
     }
 
@@ -1132,6 +1160,72 @@ private fun BiometricLockOverlay(
                 Icon(Icons.Rounded.Fingerprint, contentDescription = null, tint = Color.Black)
                 Spacer(Modifier.size(8.dp))
                 Text("Unlock Luna", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelfUpgradeConfirmationCard(
+    goal: String,
+    accent: Color,
+    onApprove: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.72f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF0A1228))
+                .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(24.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Approve Self-Upgrade?",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Antigravity will edit Luna's code and rebuild the app for:",
+                color = Color(0xFFA8B5D6),
+                fontSize = 12.sp
+            )
+            Text(
+                text = goal.take(240),
+                color = Color(0xFFE6EEFF),
+                fontSize = 13.sp,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onCancel,
+                    modifier = Modifier.weight(1f),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2542))
+                ) {
+                    Text("Cancel", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onApprove,
+                    modifier = Modifier.weight(1f),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = accent)
+                ) {
+                    Text("Approve", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

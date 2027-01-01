@@ -91,6 +91,7 @@ fun LunaMiniAppRunner(
     val melodyPlayer = remember { LunaMelodyPlayer(scope) }
     val latestCameraJpeg = remember { AtomicReference<ByteArray?>(null) }
     val lastVisionCallMs = remember { AtomicLong(0L) }
+    val lastMusicSearchMs = remember { AtomicLong(0L) }
     var useFrontCamera by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var latestRuntimeError by remember(app.id, app.htmlCode) { mutableStateOf<String?>(null) }
@@ -210,6 +211,9 @@ fun LunaMiniAppRunner(
 
             @JavascriptInterface
             fun openMusicSearch(query: String) {
+                val now = System.currentTimeMillis()
+                if (now - lastMusicSearchMs.get() < 2000L) return
+                lastMusicSearchMs.set(now)
                 val clean = query.trim().take(120)
                 if (clean.isBlank()) return
                 runCatching {

@@ -1,5 +1,6 @@
 package com.geminicharm.agent
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,6 +106,26 @@ class AntigravityBridgeUpdateLogicTest {
                 installedLastUpdateMs = 100_000L,
                 installedSha256 = "installed"
             )
+        )
+    }
+
+    @Test
+    fun httpsBridgeNeverFallsBackToLoopbackAndRejectsRemoteCleartext() {
+        assertEquals(
+            listOf("https://my-host.tail1234.ts.net"),
+            AntigravityBridgeClient.resolveCandidateBaseUrls("https://my-host.tail1234.ts.net/")
+        )
+        assertEquals(
+            emptyList<String>(),
+            AntigravityBridgeClient.resolveCandidateBaseUrls("http://evil.example.com:8787")
+        )
+        assertEquals(
+            listOf("http://127.0.0.1:8787"),
+            AntigravityBridgeClient.resolveCandidateBaseUrls("")
+        )
+        assertEquals(
+            listOf("http://127.0.0.1:8787"),
+            AntigravityBridgeClient.resolveCandidateBaseUrls("http://127.0.0.1:8787/")
         )
     }
 }

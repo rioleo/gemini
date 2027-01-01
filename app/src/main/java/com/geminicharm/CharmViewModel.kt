@@ -2,6 +2,7 @@ package com.geminicharm
 
 import android.app.Activity
 import android.app.Application
+import android.app.KeyguardManager
 import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Build
@@ -80,6 +81,16 @@ data class AudioLevelState(
     val outputLevel: Float = 0f
 )
 
+data class PendingSelfModifyRequest(
+    val goal: String,
+    val includeAudio: Boolean = false,
+    val ambientAudioSeconds: Int = 0,
+    val includePhoto: Boolean = false,
+    val includeVideo: Boolean = false,
+    val videoSeconds: Int = 5,
+    val requestedAtMs: Long = System.currentTimeMillis()
+)
+
 data class CharmUiState(
     val config: CharmConfig = CharmConfig(),
     val persona: CharmPersona = CharmPersona(),
@@ -114,6 +125,7 @@ data class CharmUiState(
     val isBridgeBusy: Boolean = false,
     val isApkUpdateBusy: Boolean = false,
     val pendingApkUpdate: PendingApkUpdate? = null,
+    val pendingSelfModifyRequest: PendingSelfModifyRequest? = null,
     val selfRules: List<LunaSelfRule> = emptyList(),
     val capabilityGaps: List<LunaCapabilityGap> = emptyList(),
     val starFieldContext: StarFieldContext = StarFieldContext()
@@ -211,7 +223,9 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         getGoogleAccessToken = { resolveFreshGoogleAccessToken(forceRefresh = false) },
         onRefreshGoogleAccessToken = { resolveFreshGoogleAccessToken(forceRefresh = true) },
         isPersonalContextAllowed = {
-            _uiState.value.config.personalContextEnabled && !_uiState.value.isLockedByBiometric
+            _uiState.value.config.personalContextEnabled &&
+                !_uiState.value.isLockedByBiometric &&
+                !isDeviceKeyguardLocked()
         },
         getTasks = { _uiState.value.tasks },
         onAddTask = { task ->
@@ -1731,7 +1745,11 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 if (!manualTest) showBanner("New Luna update detected — downloading...")
-                antigravityBridge.downloadLatestApk(cfg.antigravityBridgeUrl, cfg.antigravityBridgeToken)
+                antigravityBridge.downloadLatestApk(
+                    baseUrl = cfg.antigravityBridgeUrl,
+                    token = cfg.antigravityBridgeToken,
+                    expectedSha256 = health.apkSha256
+                )
             }
 
             downloaded.onFailure { err ->
@@ -1985,6 +2003,32 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isDeviceKeyguardLocked(): Boolean {
+        val km = getApplication<Application>().getSystemService(KeyguardManager::class.java)
+        return km?.isKeyguardLocked == true
+    }
+
+    fun approvePendingSelfModify() {
+        val req = _uiState.value.pendingSelfModifyRequest ?: return
+        _uiState.update { it.copy(pendingSelfModifyRequest = null) }
+        hapticTick(strong = false)
+        startAntigravityDelegation(
+            goal = req.goal,
+            selfModify = true,
+            includeAudio = req.includeAudio,
+            ambientAudioSeconds = req.ambientAudioSeconds,
+            includePhoto = req.includePhoto,
+            includeVideo = req.includeVideo,
+            videoSeconds = req.videoSeconds,
+            approvedByUser = true
+        )
+    }
+
+    fun dismissPendingSelfModify() {
+        _uiState.update { it.copy(pendingSelfModifyRequest = null) }
+        showBanner("Self-upgrade cancelled")
+    }
+
     private fun startAntigravityDelegation(
         goal: String,
         selfModify: Boolean,
@@ -1992,13 +2036,44 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
         ambientAudioSeconds: Int = 0,
         includePhoto: Boolean = false,
         includeVideo: Boolean = false,
-        videoSeconds: Int = 5
+        videoSeconds: Int = 5,
+        approvedByUser: Boolean = false
     ): org.json.JSONObject {
+        if (_uiState.value.isLockedByBiometric || isDeviceKeyguardLocked()) {
+            return org.json.JSONObject()
+                .put("status", "locked")
+                .put("message", "Unlock your phone first to delegate tasks to Antigravity.")
+        }
         val cfg = _uiState.value.config
         if (cfg.antigravityBridgeUrl.isBlank() || cfg.antigravityBridgeToken.isBlank()) {
             return org.json.JSONObject()
                 .put("status", "not_configured")
                 .put("message", "Antigravity Bridge is not configured yet. Add the Bridge URL and Token in Settings.")
+        }
+
+        // Security: Require an explicit on-device tap before allowing Antigravity to edit code & rebuild,
+        // preventing indirect prompt injection (e.g. from Gmail/Drive/camera OCR) from triggering code edits.
+        if (selfModify && !approvedByUser) {
+            _uiState.update {
+                it.copy(
+                    pendingSelfModifyRequest = PendingSelfModifyRequest(
+                        goal = goal,
+                        includeAudio = includeAudio,
+                        ambientAudioSeconds = ambientAudioSeconds,
+                        includePhoto = includePhoto,
+                        includeVideo = includeVideo,
+                        videoSeconds = videoSeconds
+                    )
+                )
+            }
+            hapticTick(strong = true)
+            showBanner("Tap Approve on screen to start self-upgrade")
+            return org.json.JSONObject()
+                .put("status", "confirmation_required")
+                .put(
+                    "message",
+                    "Waiting for owner confirmation on screen before Antigravity edits and rebuilds Luna."
+                )
         }
 
         // Capture full verbatim user message & recent context synchronously BEFORE launching coroutine.
@@ -2020,7 +2095,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
                 requestedVideo = includeVideo
             )
         ) {
-            Log.d("CharmViewModel", "Suppressed redundant Antigravity delegation while live camera vision is active: '$goal'")
+            Log.d("CharmViewModel", "Suppressed redundant Antigravity delegation while live camera vision is active (goalLen=${goal.length})")
             return org.json.JSONObject()
                 .put("status", "handled_locally_by_live_vision")
                 .put(
@@ -2255,7 +2330,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyBridgeFromDebugIntent(url: String?, token: String?) {
-        if (!BuildConfig.DEBUG) return
+        if (!BuildConfig.DEBUG || !BuildConfig.ALLOW_DEBUG_INTENT_PROVISIONING) return
         if (url.isNullOrBlank() && token.isNullOrBlank()) return
         updateConfig {
             it.copy(
@@ -2267,6 +2342,10 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun delegateAutonomousGoal(goal: String): String {
+        if (_uiState.value.isLockedByBiometric || isDeviceKeyguardLocked()) {
+            showBanner("Unlock phone to run autonomous agent")
+            return "locked"
+        }
         val state = _uiState.value
         val deviceCtx = if (state.config.personalContextEnabled) {
             deviceContextProvider.buildCompactLiveContextSnapshot(
@@ -2651,7 +2730,7 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyApiKeyFromDebugIntent(apiKey: String) {
-        if (!BuildConfig.DEBUG || apiKey.isBlank()) return
+        if (!BuildConfig.DEBUG || !BuildConfig.ALLOW_DEBUG_INTENT_PROVISIONING || apiKey.isBlank()) return
         updateConfig { it.copy(apiKey = apiKey.trim()) }
         showBanner("Gemini API key configured (encrypted)")
     }
@@ -2742,8 +2821,8 @@ class CharmViewModel(application: Application) : AndroidViewModel(application) {
             )
         ) return
         if (!LunaSafetyGuard.checkPromptSafety(userRequest).safe) return
-        Log.i("CharmViewModel", "Auto-escalating refused self-modification request to Antigravity: '$userRequest'")
-        showBanner("Auto-delegating self-upgrade to Antigravity...")
+        Log.i("CharmViewModel", "Auto-escalating refused self-modification request to Antigravity (requestLen=${userRequest.length})")
+        showBanner("Confirm self-upgrade on screen to send to Antigravity")
         startAntigravityDelegation(goal = userRequest, selfModify = true)
     }
 

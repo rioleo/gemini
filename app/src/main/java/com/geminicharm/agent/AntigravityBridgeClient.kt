@@ -132,25 +132,15 @@ class AntigravityBridgeClient(private val context: Context) {
         raw.trim().trimEnd('/')
 
     /**
-     * Returns candidate base URLs in priority order, promoting the last recently working
-     * transport (Tailscale HTTPS vs USB loopback) to avoid multi-second failover timeouts.
+     * Returns validated candidate base URLs.
+     * Security:
+     * - Only allows HTTPS endpoints or explicit local loopback (`http://127.0.0.1` / `http://localhost`).
+     * - Never silently falls back from a configured HTTPS URL to `http://127.0.0.1:8787`, preventing
+     *   another unprivileged app on Android from binding loopback port 8787 to harvest Bearer tokens
+     *   or user media during transient Tailscale disconnects.
      */
-    private fun candidateBaseUrls(raw: String): List<String> {
-        val primary = normalizeBaseUrl(raw)
-        val usbFallback = "http://127.0.0.1:8787"
-        val baseList = when {
-            primary.isBlank() -> listOf(usbFallback)
-            primary.startsWith("http://127.0.0.1") || primary.startsWith("http://localhost") -> listOf(primary)
-            else -> listOf(primary, usbFallback)
-        }
-        val preferred = lastWorkingBaseUrl
-        val fresh = preferred != null && (System.currentTimeMillis() - lastWorkingBaseUrlAtMs) < 90_000L
-        return if (fresh && preferred in baseList && baseList.first() != preferred) {
-            listOf(preferred!!) + baseList.filterNot { it == preferred }
-        } else {
-            baseList
-        }
-    }
+    internal fun candidateBaseUrls(raw: String): List<String> =
+        resolveCandidateBaseUrls(raw)
 
     private fun markWorkingBaseUrl(url: String) {
         lastWorkingBaseUrl = url
@@ -799,10 +789,15 @@ class AntigravityBridgeClient(private val context: Context) {
      * Downloads the latest APK from the authenticated Antigravity Host Bridge
      * atomically and verifies ZIP/APK magic bytes + SHA-256.
      */
-    suspend fun downloadLatestApk(baseUrl: String, token: String): Result<DownloadedApk> =
+    suspend fun downloadLatestApk(
+        baseUrl: String,
+        token: String,
+        expectedSha256: String = ""
+    ): Result<DownloadedApk> =
         withContext(Dispatchers.IO) {
             runCatching {
                 require(token.isNotBlank()) { "Bridge token required." }
+                val cleanExpectedSha = expectedSha256.trim().lowercase()
 
                 val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
                 val tmpFile = File(updatesDir, "gemini-luna-update.apk.tmp")
@@ -841,13 +836,17 @@ class AntigravityBridgeClient(private val context: Context) {
                                 }
                             }
                             if (total <= 0L) error("Empty APK body")
+                            val computedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                            if (cleanExpectedSha.isNotBlank() && !computedSha.equals(cleanExpectedSha, ignoreCase = true)) {
+                                error("APK integrity check failed (SHA-256 mismatch)")
+                            }
                             if (apkFile.exists()) apkFile.delete()
                             if (!tmpFile.renameTo(apkFile)) {
                                 tmpFile.copyTo(apkFile, overwrite = true)
                                 tmpFile.delete()
                             }
                             downloadedSize = total
-                            downloadedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                            downloadedSha = computedSha
                         }
                     }
                     if (attempt.isSuccess) break
@@ -864,6 +863,20 @@ class AntigravityBridgeClient(private val context: Context) {
     fun launchPackageInstaller(apkFile: File): UpdateInstallLaunchResult {
         if (!apkFile.exists() || apkFile.length() <= 0L) {
             return UpdateInstallLaunchResult.Failed("Downloaded APK missing")
+        }
+        val archivePkg = runCatching {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            }
+            info?.packageName
+        }.getOrNull()
+        if (archivePkg != context.packageName) {
+            runCatching { apkFile.delete() }
+            return UpdateInstallLaunchResult.Failed("APK package verification failed")
         }
         if (!canRequestPackageInstalls()) {
             return UpdateInstallLaunchResult.NeedsUnknownSourcesPermission
@@ -906,6 +919,17 @@ class AntigravityBridgeClient(private val context: Context) {
         }
 
     companion object {
+        fun resolveCandidateBaseUrls(raw: String): List<String> {
+            val primary = raw.trim().trimEnd('/')
+            val usbLoopback = "http://127.0.0.1:8787"
+            return when {
+                primary.isBlank() -> listOf(usbLoopback)
+                primary.startsWith("https://") -> listOf(primary)
+                primary.startsWith("http://127.0.0.1") || primary.startsWith("http://localhost") -> listOf(primary)
+                else -> emptyList()
+            }
+        }
+
         fun isNewerApkAvailable(
             health: BridgeHealth,
             installedLastUpdateMs: Long,

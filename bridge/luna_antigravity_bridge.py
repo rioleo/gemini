@@ -19,6 +19,7 @@ import base64
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import queue
@@ -623,6 +624,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     token: str = ""
     default_model: str = "flash"
+    _state_lock = threading.Lock()
     apk_mtime_by_task: dict = {}
     created_at_by_task: dict = {}
     task_user_text_by_task: dict = {}
@@ -634,6 +636,25 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
     apk_broadcaster = None
     adb_installer = None
     memory_store = None
+
+    @classmethod
+    def _prune_task_state_locked(cls):
+        """Evicts stale task tracking entries & raw user prompts from RAM (>2h or >128 items)."""
+        cutoff = time.time() - 7200.0
+        stale = [cid for cid, ts in cls.created_at_by_task.items() if ts < cutoff]
+        if len(cls.created_at_by_task) - len(stale) > 128:
+            ordered = sorted(cls.created_at_by_task.items(), key=lambda kv: kv[1])
+            extra = len(ordered) - 128
+            for cid, _ in ordered[:extra]:
+                if cid not in stale:
+                    stale.append(cid)
+        for cid in stale:
+            cls.created_at_by_task.pop(cid, None)
+            cls.apk_mtime_by_task.pop(cid, None)
+            cls.task_user_text_by_task.pop(cid, None)
+            cls.task_self_modify_by_task.pop(cid, None)
+            cls.ingested_tasks.discard(cid)
+            cls.archived_tasks.discard(cid)
 
     @classmethod
     def _get_apk_metadata(cls) -> tuple:
@@ -675,6 +696,27 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _check_host(self) -> bool:
+        """Blocks DNS-rebinding probes by allowing only loopback and private Tailscale Host headers."""
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return True
+        if host_hdr.startswith("["):
+            hostname = host_hdr.split("]", 1)[0].lstrip("[")
+        else:
+            hostname = host_hdr.split(":", 1)[0]
+        if hostname in ("127.0.0.1", "localhost", "::1") or hostname.endswith(".ts.net"):
+            return True
+        self._send_json(403, {"error": "Disallowed Host header"})
+        return False
+
+    def _is_authenticated(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        candidate = auth[7:].strip()
+        return bool(candidate) and hmac.compare_digest(candidate, self.token)
+
     def _check_auth(self) -> bool:
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
@@ -687,7 +729,13 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        if not self._check_host():
+            return
+
         if self.path == "/health":
+            if not self._is_authenticated():
+                self._send_json(200, {"status": "ok"})
+                return
             has_ls = bool(
                 os.environ.get("ANTIGRAVITY_LS_ADDRESS")
                 and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
@@ -770,7 +818,8 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                     run_state = state.get("runState", "RUN_STATE_IDLE")
                     summary = state.get("summary", "")
                     reply, step_count, progress_hint = inspect_transcript(conv_id)
-                    created_at = self.created_at_by_task.get(conv_id, 0.0)
+                    with self._state_lock:
+                        created_at = self.created_at_by_task.get(conv_id, 0.0)
                     elapsed = time.time() - created_at if created_at > 0 else 999.0
                     # Guard against brief initial IDLE race before planner starts emitting steps
                     is_done = run_state == "RUN_STATE_IDLE" and (bool(reply) or elapsed > 12.0)
@@ -782,7 +831,8 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                         or (since_step >= 0 and step_count > since_step and bool(progress_hint))
                     )
                     if should_return:
-                        initial_apk_mtime = self.apk_mtime_by_task.get(conv_id)
+                        with self._state_lock:
+                            initial_apk_mtime = self.apk_mtime_by_task.get(conv_id)
                         cur_apk_mtime = APK_PATH.stat().st_mtime if APK_PATH.exists() else 0.0
                         apk_updated = (
                             initial_apk_mtime is not None
@@ -791,9 +841,17 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                         )
                         _, apk_updated_ms, _, apk_sha256 = self._get_apk_metadata()
                         final_reply = reply or (summary if is_done else "")
-                        if is_done and final_reply and self.memory_store is not None and conv_id not in self.ingested_tasks:
-                            self.ingested_tasks.add(conv_id)
-                            orig_user = self.task_user_text_by_task.get(conv_id, "")
+                        should_ingest = False
+                        orig_user = ""
+                        was_self_mod = False
+                        if is_done and final_reply and self.memory_store is not None:
+                            with self._state_lock:
+                                if conv_id not in self.ingested_tasks:
+                                    self.ingested_tasks.add(conv_id)
+                                    should_ingest = True
+                                    orig_user = self.task_user_text_by_task.pop(conv_id, "")
+                                    was_self_mod = bool(self.task_self_modify_by_task.get(conv_id))
+                        if should_ingest:
                             if orig_user:
                                 try:
                                     self.memory_store.ingest_turn(
@@ -804,7 +862,7 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                                     )
                                 except Exception:
                                     pass
-                            if self.task_self_modify_by_task.get(conv_id) and apk_updated:
+                            if was_self_mod and apk_updated:
                                 try:
                                     self.memory_store.resolve_gaps(resolution_note=final_reply)
                                 except Exception:
@@ -824,8 +882,13 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
                                 "apkSha256": apk_sha256,
                             },
                         )
-                        if is_done and self.auto_archive_on_complete and conv_id not in self.archived_tasks:
-                            self.archived_tasks.add(conv_id)
+                        should_archive = False
+                        if is_done and self.auto_archive_on_complete:
+                            with self._state_lock:
+                                if conv_id not in self.archived_tasks:
+                                    self.archived_tasks.add(conv_id)
+                                    should_archive = True
+                        if should_archive:
                             threading.Thread(
                                 target=archive_conversation,
                                 args=(conv_id,),
@@ -902,7 +965,9 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
         try:
             raw_body = self.rfile.read(length)
             if self.headers.get("Content-Encoding", "").lower().strip() == "gzip":
-                raw_body = gzip.decompress(raw_body)
+                # Bounded streaming decompression to prevent gzip decompression bombs
+                with gzip.GzipFile(fileobj=io.BytesIO(raw_body)) as gz:
+                    raw_body = gz.read(max_bytes + 1)
                 if len(raw_body) > max_bytes:
                     self._send_json(400, {"error": "Decompressed body exceeds limit"})
                     return None
@@ -912,6 +977,8 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             return None
 
     def do_POST(self):
+        if not self._check_host():
+            return
         if not self._check_auth():
             return
 
@@ -1085,10 +1152,12 @@ class LunaBridgeHandler(BaseHTTPRequestHandler):
             conv_id = conv.get("id", "")
             if not conv_id:
                 raise RuntimeError("Antigravity returned no conversation ID")
-            self.apk_mtime_by_task[conv_id] = APK_PATH.stat().st_mtime if APK_PATH.exists() else 0.0
-            self.created_at_by_task[conv_id] = time.time()
-            self.task_user_text_by_task[conv_id] = user_message or goal
-            self.task_self_modify_by_task[conv_id] = self_modify
+            with self._state_lock:
+                self._prune_task_state_locked()
+                self.apk_mtime_by_task[conv_id] = APK_PATH.stat().st_mtime if APK_PATH.exists() else 0.0
+                self.created_at_by_task[conv_id] = time.time()
+                self.task_user_text_by_task[conv_id] = user_message or goal
+                self.task_self_modify_by_task[conv_id] = self_modify
             self._send_json(
                 200,
                 {
@@ -1115,14 +1184,23 @@ def main():
     parser.add_argument("--port", type=int, default=8787, help="Port (default 8787)")
     parser.add_argument("--model", default="flash", help="Default Antigravity model alias (flash, pro)")
     parser.add_argument("--no-auto-archive", action="store_true", help="Keep completed Luna conversations unarchived in sidebar")
+    parser.add_argument(
+        "--enable-wireless-adb",
+        action="store_true",
+        help="Opt-in: silently install newly built APKs via USB/Wi-Fi/Tailscale ADB instead of SSE OTA prompt",
+    )
     args = parser.parse_args()
 
     token = load_or_create_token()
     LunaBridgeHandler.token = token
     LunaBridgeHandler.default_model = args.model
     LunaBridgeHandler.auto_archive_on_complete = not args.no_auto_archive
-    adb_installer = SilentAdbAutoInstaller()
-    adb_installer.start()
+    wireless_adb_enabled = args.enable_wireless_adb or os.environ.get("LUNA_ENABLE_WIRELESS_ADB") == "1"
+    adb_installer = None
+    if wireless_adb_enabled:
+        disable_adb_verifier = os.environ.get("LUNA_DISABLE_ADB_VERIFIER") == "1"
+        adb_installer = SilentAdbAutoInstaller(disable_adb_verifier=disable_adb_verifier)
+        adb_installer.start()
     LunaBridgeHandler.adb_installer = adb_installer
     broadcaster = ApkUpdateBroadcaster(LunaBridgeHandler._get_apk_metadata, adb_installer=adb_installer)
     broadcaster.start()

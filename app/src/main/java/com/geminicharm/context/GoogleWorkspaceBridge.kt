@@ -169,7 +169,7 @@ class GoogleWorkspaceBridge(private val context: Context) {
         }
 
         return runCatching {
-            val safeQ = query.replace("'", "").trim()
+            val safeQ = query.replace("\\", "\\\\").replace("'", "\\'").trim()
             val driveQuery = if (safeQ.isBlank()) {
                 "trashed = false"
             } else {

@@ -12,6 +12,11 @@ val localProps = Properties().apply {
 }
 val defaultGeminiKey = (localProps.getProperty("GEMINI_API_KEY") ?: "").replace("\"", "\\\"")
 val defaultGoogleClientId = (localProps.getProperty("GOOGLE_OAUTH_CLIENT_ID") ?: "").replace("\"", "\\\"")
+val allowDebugIntentProvisioning = (
+    providers.gradleProperty("allowDebugIntentProvisioning").orNull
+        ?: localProps.getProperty("ALLOW_DEBUG_INTENT_PROVISIONING")
+        ?: "false"
+    ).equals("true", ignoreCase = true)
 
 android {
     namespace = "com.geminicharm"
@@ -27,6 +32,7 @@ android {
 
         buildConfigField("String", "DEFAULT_GEMINI_API_KEY", "\"$defaultGeminiKey\"")
         buildConfigField("String", "DEFAULT_GOOGLE_OAUTH_CLIENT_ID", "\"$defaultGoogleClientId\"")
+        buildConfigField("boolean", "ALLOW_DEBUG_INTENT_PROVISIONING", allowDebugIntentProvisioning.toString())
     }
 
     buildTypes {

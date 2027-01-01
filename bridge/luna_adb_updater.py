@@ -192,8 +192,9 @@ class _Socks5TcpForwarder:
 
 
 class SilentAdbAutoInstaller:
-    def __init__(self):
+    def __init__(self, disable_adb_verifier: bool = False):
         self.adb = find_adb()
+        self.disable_adb_verifier = disable_adb_verifier
         self._install_lock = threading.Lock()
         self._tunnel = _Socks5TcpForwarder(LOCAL_TUNNEL_PORT, self._resolve_tailscale_ip)
         self._last_install_result = {"ok": False, "transport": "", "timestampMs": 0}
@@ -259,8 +260,9 @@ class SilentAdbAutoInstaller:
             if serial not in self._list_online_devices():
                 return (False, transport_label, "device offline after connect")
 
-        # Keep Play Protect scan off for ADB installs (leaves Play Protect ON for all other apps!)
-        self._run_adb(["-s", serial, "shell", "settings", "put", "global", "verifier_verify_adb_installs", "0"], timeout=5)
+        # Only disable Play Protect ADB-install scan when explicitly opted in via LUNA_DISABLE_ADB_VERIFIER=1
+        if self.disable_adb_verifier:
+            self._run_adb(["-s", serial, "shell", "settings", "put", "global", "verifier_verify_adb_installs", "0"], timeout=5)
 
         code, out, err = self._run_adb(
             ["-s", serial, "install", "-r", "-t", str(apk_path)],

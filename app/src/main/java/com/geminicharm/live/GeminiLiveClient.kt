@@ -91,10 +91,12 @@ class GeminiLiveClient(
         activeKeyForRedaction = apiKey.trim()
         callbacks.onConnectionStateChanged(LiveConnectionState.CONNECTING)
 
-        val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
         val url =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
-        val request = Request.Builder().url(url).build()
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        val request = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey.trim())
+            .build()
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {

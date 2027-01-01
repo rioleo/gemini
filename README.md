@@ -94,16 +94,19 @@ From a terminal inside **Antigravity**:
 ./bridge/start_bridge.sh 8787
 ```
 
-This automatically generates a private pairing token, bridges USB when plugged in, and—if [Tailscale](https://tailscale.com/) is installed—sets up a private HTTPS link and pairs your phone automatically. Once paired, unplug USB and Luna stays connected over Wi-Fi or 5G.
+This automatically generates a private pairing token (`~/.gemini/luna_bridge_token`), bridges USB when plugged in, and—if [Tailscale](https://tailscale.com/) is installed—sets up a private HTTPS link. Enter the printed URL and token in Luna **Settings** once, then unplug USB and Luna stays connected over Wi-Fi or 5G.
 
 ---
 
 ## Privacy & Guardrails
 
 - **Push-to-Talk only:** The microphone is physically off until you hold to speak.
+- **Lockscreen & self-upgrade protection:** Personal data and Antigravity tasks require an unlocked phone, and code self-upgrades require an explicit on-device **Approve** tap.
 - **Face tracking stays on your phone:** The front camera never saves or uploads frames; you can toggle it off anytime in Settings or by voice.
 - **Private by default:** Your API keys and tokens stay encrypted on your device, your long-term memory lives privately on your own computer, and the computer bridge requires your personal token over a private connection.
 - **Sandboxed mini-apps & built-in safety:** Generated mini-apps run isolated from your keys and personal data, and destructive device actions are hard-blocked.
+
+See [SECURITY.md](SECURITY.md) for the full threat model and opt-in advanced options.
 
 ---
 
